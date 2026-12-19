@@ -33,7 +33,8 @@ const MODE_ICON = { loop: '↻', one: '↻¹', shuffle: '⇄' };
 
 const LS = {
   get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
-  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} },
+  remove(k) { try { localStorage.removeItem(k); } catch (e) {} }
 };
 
 const state = {
@@ -649,6 +650,115 @@ function togglePlay() {
   else audio.pause();
 }
 
+// ---------------------------------------------------------------------------
+// 定时关闭（睡眠定时器）
+//   mode = 'minutes'  : 倒计时到点后自动暂停播放，可自定义 1–720 分钟
+//   mode = 'song-end' : 当前歌曲播放结束后停止，不再自动切下一首
+// 状态写入 localStorage，刷新/重开 App 后仍能恢复
+// ---------------------------------------------------------------------------
+let sleepState = null;
+let sleepTicker = null;
+
+function sleepSave() {
+  if (sleepState) LS.set('xz_sleep', sleepState); else LS.remove('xz_sleep');
+}
+function fmtSleepRemain(ms) {
+  let s = Math.max(0, Math.ceil(ms / 1000));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+  const pad = n => String(n).padStart(2, '0');
+  return h > 0 ? (h + ':' + pad(m) + ':' + pad(sec)) : (pad(m) + ':' + pad(sec));
+}
+function updateSleepUI() {
+  const btn = $('#sleepBtn'), label = $('#sleepLabel'), st = $('#sleepState'), cancel = $('#sleepCancel');
+  if (!btn || !label) return;
+  const active = !!(sleepState && (sleepState.mode === 'song-end' || sleepState.endsAt > Date.now()));
+  btn.classList.toggle('on', active);
+  if (sleepState && sleepState.mode === 'minutes' && sleepState.endsAt > Date.now()) {
+    const txt = fmtSleepRemain(sleepState.endsAt - Date.now());
+    label.textContent = txt;
+    btn.title = '定时关闭：剩余 ' + txt + '（点击修改）';
+    if (st) st.textContent = '将在 ' + txt + ' 后自动暂停播放';
+  } else if (sleepState && sleepState.mode === 'song-end') {
+    label.textContent = '本曲后';
+    btn.title = '定时关闭：播完当前歌曲后停止';
+    if (st) st.textContent = '当前歌曲播完后自动停止';
+  } else {
+    label.textContent = '定时';
+    btn.title = '定时关闭';
+    if (st) st.textContent = '到时间后自动暂停播放';
+  }
+  if (cancel) cancel.disabled = !sleepState;
+  $$('.sleep-preset').forEach(b => {
+    const mins = +b.dataset.sleepMin;
+    b.classList.toggle('on', !!(sleepState && sleepState.mode === 'minutes' && sleepState.preset === mins));
+  });
+  const se = $('#sleepSongEnd');
+  if (se) se.classList.toggle('on', !!(sleepState && sleepState.mode === 'song-end'));
+}
+function stopSleepTicker() {
+  if (sleepTicker) { clearInterval(sleepTicker); sleepTicker = null; }
+}
+function ensureSleepTicker() {
+  stopSleepTicker();
+  sleepTicker = setInterval(sleepTick, 500);
+}
+function clearSleep() {
+  stopSleepTicker();
+  sleepState = null;
+  sleepSave();
+  updateSleepUI();
+}
+function sleepTick() {
+  if (!sleepState) { stopSleepTicker(); updateSleepUI(); return; }
+  if (sleepState.mode === 'minutes' && Date.now() >= sleepState.endsAt) {
+    try { audio.pause(); } catch (e) {}
+    clearSleep();
+    updatePlayUI();
+    toast('定时关闭：已暂停播放', 3600);
+    return;
+  }
+  updateSleepUI();
+}
+function startSleepMinutes(mins, preset) {
+  const n = Number(mins);
+  if (!Number.isFinite(n) || n < 1 || n > 720) { toast('请输入 1–720 之间的分钟数'); return false; }
+  const m = Math.round(n);
+  sleepState = { mode: 'minutes', endsAt: Date.now() + m * 60000, minutes: m, preset: preset || null };
+  sleepSave();
+  ensureSleepTicker();
+  updateSleepUI();
+  toast('已设置：' + m + ' 分钟后自动暂停', 3000);
+  return true;
+}
+function startSleepSongEnd() {
+  stopSleepTicker();
+  sleepState = { mode: 'song-end' };
+  sleepSave();
+  updateSleepUI();
+  toast('已设置：播完当前歌曲后停止', 3000);
+}
+function restoreSleep() {
+  const saved = LS.get('xz_sleep', null);
+  if (saved && saved.mode === 'minutes' && saved.endsAt > Date.now()) {
+    sleepState = saved;
+    ensureSleepTicker();
+  } else if (saved && saved.mode === 'song-end') {
+    sleepState = saved;
+  } else {
+    sleepState = null;
+    LS.remove('xz_sleep');
+  }
+  updateSleepUI();
+}
+function openSleepModal() {
+  const m = $('#sleepModal'); if (!m) return;
+  m.hidden = false;
+  updateSleepUI();
+}
+function closeSleepModal() {
+  const m = $('#sleepModal'); if (m) m.hidden = true;
+}
+
 // 音频事件
 audio.addEventListener('play', () => updatePlayUI());
 audio.addEventListener('pause', () => updatePlayUI());
@@ -670,7 +780,15 @@ audio.addEventListener('timeupdate', () => {
   }
   syncLyrics();
 });
-audio.addEventListener('ended', () => playNext(true));
+audio.addEventListener('ended', () => {
+  if (sleepState && sleepState.mode === 'song-end') {
+    clearSleep();
+    updatePlayUI();
+    toast('已播完当前歌曲，定时关闭', 3600);
+    return;
+  }
+  playNext(true);
+});
 audio.addEventListener('error', () => {
   if (!state.current) return;
   const cur = state.current;
@@ -947,6 +1065,27 @@ function bindEvents() {
   $('#lyricsClose').addEventListener('click', closeLyrics);
   $('#queueBtn').addEventListener('click', () => { if ($('#queueDrawer').hidden) openQueue(); else closeQueue(); });
   $('#queueClose').addEventListener('click', closeQueue);
+  // 定时关闭
+  $('#sleepBtn').addEventListener('click', openSleepModal);
+  $('#sleepClose').addEventListener('click', closeSleepModal);
+  $('#sleepModal').addEventListener('click', e => { if (e.target.id === 'sleepModal') closeSleepModal(); });
+  $$('.sleep-preset').forEach(b => b.addEventListener('click', () => {
+    if (startSleepMinutes(+b.dataset.sleepMin, +b.dataset.sleepMin)) closeSleepModal();
+  }));
+  $('#sleepSongEnd').addEventListener('click', () => { startSleepSongEnd(); closeSleepModal(); });
+  $('#sleepCustomStart').addEventListener('click', () => {
+    const input = $('#sleepCustom');
+    if (startSleepMinutes(input.value, null)) { input.value = ''; closeSleepModal(); }
+  });
+  $('#sleepCustom').addEventListener('keydown', e => {
+    if (e.key === 'Enter') { e.preventDefault(); $('#sleepCustomStart').click(); }
+  });
+  $('#sleepCancel').addEventListener('click', () => {
+    const had = !!sleepState;
+    clearSleep();
+    closeSleepModal();
+    if (had) toast('已关闭定时', 2200);
+  });
   $('#queueList').addEventListener('click', e => {
     const row = e.target.closest('.q-row'); if (!row) return;
     const idx = +row.dataset.qi;
@@ -993,7 +1132,7 @@ function bindEvents() {
   document.addEventListener('keydown', e => {
     const tg = e.target;
     if (tg && (/^(INPUT|TEXTAREA|SELECT)$/.test(tg.tagName))) return;
-    if (e.key === 'Escape') { if (!$('#playlistModal').hidden) $('#playlistModal').hidden = true; else if (!$('#confirmModal').hidden) { $('#confirmModal').hidden = true; state.pmConfirm = null; } else if (!$('#lyricsPanel').hidden) closeLyrics(); else closeQueue(); return; }
+    if (e.key === 'Escape') { if (!$('#sleepModal').hidden) closeSleepModal(); else if (!$('#playlistModal').hidden) $('#playlistModal').hidden = true; else if (!$('#confirmModal').hidden) { $('#confirmModal').hidden = true; state.pmConfirm = null; } else if (!$('#lyricsPanel').hidden) closeLyrics(); else closeQueue(); return; }
     if (e.code === 'Space') { e.preventDefault(); togglePlay(); }
     else if (e.altKey && e.code === 'ArrowRight') { e.preventDefault(); playNext(false); }
     else if (e.altKey && e.code === 'ArrowLeft') { e.preventDefault(); playPrev(); }
@@ -1077,6 +1216,7 @@ async function init() {
   paintRange($('#volume')); paintRange($('#seek')); paintRange($('#lySeek'));
   if (!MODE_TEXT[state.mode]) state.mode = 'loop';
   updateModeUI();
+  restoreSleep();
   // v4：默认开启 网易云 / QQ / 米兔 / 酷我；酷狗仅作可选实验源；旧版选择不再沿用
   const savedEnabled = LS.get('xz_enabled_v4', null);
   if (Array.isArray(savedEnabled) && savedEnabled.length) state.enabled = new Set(savedEnabled.filter(id => SOURCES_FALLBACK.some(s => s.id === id)));
