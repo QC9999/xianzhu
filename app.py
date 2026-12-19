@@ -25,27 +25,21 @@ from musicdl import musicdl
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(HERE, 'static')
 
-APP_VERSION = '1.0.1'
+APP_VERSION = '1.0.2'
 
 # ---------------------------------------------------------------------------
 # 配置
 # ---------------------------------------------------------------------------
 SUPPORTED_SOURCES = {
     'KuwoMusicClient':     {'label': '酷我音乐', 'short': 'Kuwo',     'default': True},
-    'QianqianMusicClient': {'label': '千千音乐', 'short': 'Qianqian', 'default': True},
-    'BodianMusicClient':   {'label': '波点音乐', 'short': 'Bodian',   'default': True},
-    'BilibiliMusicClient': {'label': 'B站音频', 'short': 'Bilibili',  'default': False},
-    'MituMusicClient':     {'label': '米兔音乐', 'short': 'Mitu',     'default': False},
-    'JBSouMusicClient':    {'label': '煎饼搜',   'short': 'JBSou',    'default': False},
-    'MiguMusicClient':     {'label': '咪咕音乐', 'short': 'Migu',     'default': False},
-    'NeteaseMusicClient':  {'label': '网易云音乐', 'short': 'Netease', 'default': False},
-    'QQMusicClient':       {'label': 'QQ音乐',   'short': 'QQ',       'default': False},
+    'MituMusicClient':     {'label': '米兔音乐', 'short': 'Mitu',     'default': True},
+    'JBSouMusicClient':    {'label': '煎饼搜',   'short': 'JBSou',    'default': True},
+    'BodianMusicClient':   {'label': '波点音乐', 'short': 'Bodian',   'default': False},
 }
-SOURCE_ORDER = ['KuwoMusicClient', 'QianqianMusicClient', 'BodianMusicClient', 'BilibiliMusicClient',
-                'MituMusicClient', 'JBSouMusicClient', 'MiguMusicClient', 'NeteaseMusicClient', 'QQMusicClient']
+SOURCE_ORDER = ['KuwoMusicClient', 'MituMusicClient', 'JBSouMusicClient', 'BodianMusicClient']
 
 SEARCH_SIZE_PER_SOURCE = int(os.environ.get('SEARCH_SIZE_PER_SOURCE', '4'))
-PER_SOURCE_TIMEOUT = float(os.environ.get('PER_SOURCE_TIMEOUT', '35'))
+PER_SOURCE_TIMEOUT = float(os.environ.get('PER_SOURCE_TIMEOUT', '22'))
 RESULT_EXT_TO_MIME = {
     'mp3': 'audio/mpeg', 'flac': 'audio/flac', 'wav': 'audio/wav',
     'm4a': 'audio/mp4', 'aac': 'audio/aac', 'ape': 'audio/x-ape', 'ogg': 'audio/ogg',
