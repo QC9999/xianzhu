@@ -25,21 +25,23 @@ from musicdl import musicdl
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(HERE, 'static')
 
-APP_VERSION = '1.0.4'
+APP_VERSION = '1.0.5'
 
 # ---------------------------------------------------------------------------
 # 配置
 # ---------------------------------------------------------------------------
 SUPPORTED_SOURCES = {
-    'KuwoMusicClient':     {'label': '酷我音乐', 'short': 'Kuwo',     'default': True},
-    'MituMusicClient':     {'label': '米兔音乐', 'short': 'Mitu',     'default': True},
-    'JBSouMusicClient':    {'label': '综合曲库', 'short': 'JBSou',    'default': True},
-    'BodianMusicClient':   {'label': '波点音乐', 'short': 'Bodian',   'default': False},
+    # 酷狗直连解析已失效：用综合曲库的酷狗上游结果实现“酷狗音乐”专属源
+    'KugouMusicClient':    {'label': '酷狗音乐', 'short': 'Kugou',    'default': True, 'via': 'JBSouMusicClient', 'root': 'kugou'},
     'NeteaseMusicClient':  {'label': '网易云音乐', 'short': 'Netease', 'default': True},
     'QQMusicClient':       {'label': 'QQ音乐',   'short': 'QQ',       'default': True},
+    'KuwoMusicClient':     {'label': '酷我音乐', 'short': 'Kuwo',     'default': True},
+    'MituMusicClient':     {'label': '米兔音乐', 'short': 'Mitu',     'default': True},
+    'JBSouMusicClient':    {'label': '综合曲库', 'short': 'JBSou',    'default': False},
+    'BodianMusicClient':   {'label': '波点音乐', 'short': 'Bodian',   'default': False},
 }
-SOURCE_ORDER = ['KuwoMusicClient', 'MituMusicClient', 'JBSouMusicClient', 'BodianMusicClient',
-                'NeteaseMusicClient', 'QQMusicClient']
+SOURCE_ORDER = ['KugouMusicClient', 'NeteaseMusicClient', 'QQMusicClient', 'KuwoMusicClient',
+                'MituMusicClient', 'JBSouMusicClient', 'BodianMusicClient']
 
 # 综合曲库（煎饼搜）返回的结果会带上上游平台标识（root_source）
 ROOT_PLATFORM_LABELS = {
@@ -69,17 +71,20 @@ class ClientManager:
     def _build(self):
         cfg = {}
         for s in SUPPORTED_SOURCES:
+            if 'via' in SUPPORTED_SOURCES[s]:
+                continue  # 虚拟源复用其它客户端
             # 网易云单个结果解析很慢（约 19 秒/首），只取 1 首，避免超出单源超时
             size = int(os.environ.get('NETEASE_SEARCH_SIZE', '1')) if s == 'NeteaseMusicClient' else SEARCH_SIZE_PER_SOURCE
             cfg[s] = {'search_size_per_source': size, 'disable_print': True}
-        return musicdl.MusicClient(music_sources=list(SUPPORTED_SOURCES.keys()),
+        return musicdl.MusicClient(music_sources=list(cfg.keys()),
                                    init_music_clients_cfg=cfg)
 
     def client(self, source):
+        real = SUPPORTED_SOURCES.get(source, {}).get('via', source)
         with self._lock:
             if self._mc is None:
                 self._mc = self._build()
-        return self._mc.music_clients[source]
+        return self._mc.music_clients[real]
 
 
 MANAGER = ClientManager()
@@ -271,11 +276,14 @@ def _safe_search(client, keyword, url, bucket, progress):
 
 def _drain(buckets, cursors, source, seen, lock, emit):
     emitted = 0
+    root_filter = SUPPORTED_SOURCES.get(source, {}).get('root')
     for i, bucket in enumerate(buckets):
         while cursors[i] < len(bucket):
             song_info = bucket[cursors[i]]
             cursors[i] += 1
             try:
+                if root_filter and _plain(getattr(song_info, 'root_source', '')).lower() != root_filter:
+                    continue
                 ident = str(getattr(song_info, 'identifier', None))
                 with lock:
                     if ident and ident in seen:
