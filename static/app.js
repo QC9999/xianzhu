@@ -1,0 +1,1077 @@
+/* 弦柱 · 前端逻辑（原生 JS，无外部依赖） */
+(function () {
+'use strict';
+
+const $ = (s, r) => (r || document).querySelector(s);
+const $$ = (s, r) => Array.from((r || document).querySelectorAll(s));
+const audio = $('#audio');
+const content = $('#content');
+
+const SOURCES_FALLBACK = [
+  { id: 'MiguMusicClient', label: '咪咕音乐', short: 'Migu', default: true },
+  { id: 'NeteaseMusicClient', label: '网易云音乐', short: 'Netease', default: false },
+  { id: 'QQMusicClient', label: 'QQ音乐', short: 'QQ', default: false },
+  { id: 'KuwoMusicClient', label: '酷我音乐', short: 'Kuwo', default: false }
+];
+const HOT = ['周杰伦 晴天', '林俊杰 江南', '邓紫棋 泡沫', '陈奕迅 十年', '稻香', '光年之外', '孤勇者', '起风了', '郭顶 水星记', '五月天 倔强'];
+const MODE_TEXT = { loop: '列表循环', one: '单曲循环', shuffle: '随机播放' };
+const MODE_ICON = { loop: '↻', one: '↻¹', shuffle: '⇄' };
+
+const LS = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
+};
+
+const state = {
+  view: 'discover',
+  playlistId: null,
+  sources: SOURCES_FALLBACK.slice(),
+  enabled: new Set(SOURCES_FALLBACK.filter(s => s.default).map(s => s.id)),
+  liked: LS.get('xz_liked', []),
+  playlists: LS.get('xz_playlists', []),
+  recent: LS.get('xz_recent', []),
+  history: LS.get('xz_history', []),
+  localTracks: [],
+  results: [],
+  viewItems: [],
+  searchQuery: '',
+  searching: false,
+  es: null,
+  sourceStatus: {},
+  queue: [],
+  index: -1,
+  mode: LS.get('xz_mode', 'loop'),
+  current: null,
+  tokenCache: new Map(),
+  retried: false,
+  lyrics: [],
+  lyricIndex: -1,
+  lyricFor: null,
+  blobUrls: new Map(),
+  localUrls: new Map(),
+  downloading: new Set(),
+  pmTrack: null,
+  pmConfirm: null,
+  db: null
+};
+
+// ---------------------------------------------------------------------------
+// 工具
+// ---------------------------------------------------------------------------
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+function fmtTime(sec) {
+  if (!isFinite(sec) || sec < 0) return '0:00';
+  sec = Math.floor(sec);
+  const m = Math.floor(sec / 60), s = sec % 60;
+  return m + ':' + (s < 10 ? '0' : '') + s;
+}
+function fmtSize(n) {
+  if (!n || !isFinite(n)) return '';
+  if (n >= 1048576) return (n / 1048576).toFixed(1) + ' MB';
+  return Math.round(n / 1024) + ' KB';
+}
+function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
+function tkey(t) { return [t.source || t.source_key || '', t.song_name || '', t.singers || '', t.album || ''].join('|'); }
+function refOf(t) {
+  return {
+    song_name: t.song_name || '未知曲目', singers: t.singers || '未知艺人', album: t.album || '',
+    source: t.source || t.source_key || 'MiguMusicClient', source_label: t.source_label || '',
+    ext: t.ext || '', duration: t.duration || '', duration_s: t.duration_s || null, lossless: !!t.lossless
+  };
+}
+function durationSec(t) {
+  if (t.duration_s) return +t.duration_s;
+  if (typeof t.duration === 'number') return t.duration;
+  const m = String(t.duration || '').match(/(\d+):(\d+)/);
+  return m ? (+m[1]) * 60 + (+m[2]) : null;
+}
+function toast(msg, ms) {
+  const el = $('#toast');
+  el.textContent = msg; el.classList.add('show');
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => el.classList.remove('show'), ms || 2400);
+}
+function save(k, v) { LS.set(k, v); }
+
+function persistState() {
+  // 收藏/歌单/最近播放都是低频操作，直接同步写入，避免应用被立即关闭时丢数据
+  LS.set('xz_liked', state.liked);
+  LS.set('xz_playlists', state.playlists);
+  LS.set('xz_recent', state.recent);
+  LS.set('xz_history', state.history);
+  LS.set('xz_mode', state.mode);
+}
+
+// ---------------------------------------------------------------------------
+// IndexedDB：本地音乐库（整首音频 Blob 存在设备上，断网也能播）
+// ---------------------------------------------------------------------------
+function openDB() {
+  return new Promise((resolve, reject) => {
+    if (!('indexedDB' in window)) return reject(new Error('no indexedDB'));
+    const req = indexedDB.open('xianzhu-local', 1);
+    req.onupgradeneeded = () => {
+      const d = req.result;
+      if (!d.objectStoreNames.contains('tracks')) d.createObjectStore('tracks', { keyPath: 'id' });
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+function idb(mode, fn) {
+  return new Promise((resolve, reject) => {
+    if (!state.db) return reject(new Error('db not ready'));
+    const tx = state.db.transaction('tracks', mode);
+    const store = tx.objectStore('tracks');
+    let result;
+    try { result = fn(store); } catch (e) { reject(e); return; }
+    tx.oncomplete = () => resolve(result && 'result' in result ? result.result : result);
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+  });
+}
+async function loadLocalTracks() {
+  try {
+    state.db = await openDB();
+    const all = await idb('readonly', st => st.getAll());
+    state.localTracks = Array.isArray(all) ? all : [];
+  } catch (e) { state.localTracks = []; }
+  updateBadges();
+  if (state.view === 'local') renderMain();
+}
+async function putLocalTrack(item) {
+  await idb('readwrite', st => st.put(item));
+  const i = state.localTracks.findIndex(x => x.id === item.id);
+  if (i >= 0) state.localTracks[i] = item; else state.localTracks.unshift(item);
+  state.localTracks.sort((a, b) => (b.saved_at || 0) - (a.saved_at || 0));
+  updateBadges();
+}
+async function removeLocalTrack(id) {
+  try { await idb('readwrite', st => st.delete(id)); } catch (e) {}
+  state.localTracks = state.localTracks.filter(x => x.id !== id);
+  const u = state.localUrls.get(id);
+  if (u) { try { URL.revokeObjectURL(u); } catch (e) {} state.localUrls.delete(id); }
+  updateBadges();
+  if (state.view === 'local') renderMain();
+}
+function localUrl(item) {
+  if (state.localUrls.has(item.id)) return state.localUrls.get(item.id);
+  const u = URL.createObjectURL(item.blob);
+  state.localUrls.set(item.id, u);
+  return u;
+}
+function updateBadges() {
+  const set = (id, v) => { const el = $(id); if (el) el.textContent = v ? String(v) : ''; };
+  set('#badgeLiked', state.liked.length);
+  set('#badgePlaylists', state.playlists.length);
+  set('#badgeLocal', state.localTracks.length);
+}
+
+// ---------------------------------------------------------------------------
+// 图标 / 行模板
+// ---------------------------------------------------------------------------
+const DL_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3a1 1 0 0 1 1 1v9.6l3.3-3.3a1 1 0 0 1 1.4 1.4l-5 5a1 1 0 0 1-1.4 0l-5-5a1 1 0 1 1 1.4-1.4L11 13.6V4a1 1 0 0 1 1-1zm-7 15a1 1 0 0 1 1 1v1h12v-1a1 1 0 1 1 2 0v2a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-2a1 1 0 0 1 1-1z"/></svg>';
+
+function rowHTML(track, idx, kind, opts) {
+  opts = opts || {};
+  const meta = kind === 'local' ? track.meta : track;
+  const key = tkey(meta);
+  const active = state.current && tkey(state.current.meta) === key;
+  const playing = active && !audio.paused && !audio.ended;
+  const liked = kind !== 'local' && isLiked(meta);
+  let coverSrc = '';
+  if (kind === 'local') coverSrc = track.cover_data || '';
+  else if (track.token) coverSrc = '/api/cover/' + encodeURIComponent(track.token);
+  let cover = '';
+  if (coverSrc) cover = '<img src="' + esc(coverSrc) + '" alt="" loading="lazy" onerror="this.remove()">';
+  let badges = '';
+  if (meta.lossless) badges += '<span class="tag orig">无损</span>';
+  if (kind === 'local') badges += '<span class="tag orig">本地</span>';
+  const srcLabel = (kind === 'local' ? '本地' : (meta.source_label || meta.source || '')).replace('MusicClient', '');
+  let acts = '';
+  if (kind !== 'local') {
+    acts += '<button class="act-btn act-like' + (liked ? ' liked' : '') + '" data-act="like" title="' + (liked ? '取消喜欢' : '喜欢') + '">' + (liked ? '♥' : '♡') + '</button>';
+    acts += '<button class="act-btn act-playlist" data-act="playlist" title="添加到歌单">＋</button>';
+    acts += '<button class="act-btn act-dl' + (opts.downloaded ? ' dl-ok' : '') + '" data-act="download" title="' + (opts.downloaded ? '已在本机' : '下载到本地音乐库') + '">' + DL_SVG + '</button>';
+  } else {
+    acts += '<button class="act-btn act-dl" data-act="export" title="导出音频文件">' + DL_SVG + '</button>';
+  }
+  if (opts.removable) acts += '<button class="act-btn" data-act="' + opts.removable + '" title="' + (opts.removeTitle || '移除') + '">✕</button>';
+  return '<div class="track-row' + (active ? ' active' : '') + (playing ? ' is-playing' : '') + '" data-idx="' + idx + '" data-kind="' + kind + '">' +
+    '<div class="tr-num"><span>' + (idx + 1) + '</span><span class="playing-bars"><i></i><i></i><i></i></span></div>' +
+    '<div class="tr-cover">' + cover + '<span class="ph">♪</span></div>' +
+    '<div class="tr-info"><div class="tr-title"><span class="name">' + esc(meta.song_name || '未知曲目') + '</span>' + badges + '</div>' +
+    '<div class="tr-artist">' + esc(meta.singers || '未知艺人') + '</div></div>' +
+    '<div class="tr-album">' + esc(meta.album || '—') + '</div>' +
+    '<div class="tr-dur">' + esc(meta.duration || '') + '</div>' +
+    '<div class="tr-src"><span class="src-badge' + (meta.lossless ? ' lossless' : '') + '">' + esc((meta.ext || '').toUpperCase() || '音频') + '</span><span class="src-badge">' + esc(srcLabel) + '</span></div>' +
+    '<div class="tr-acts">' + acts + '</div></div>';
+}
+function listHeadHTML() {
+  return '<div class="list-head"><span></span><span></span><span>标题</span><span class="col-album">专辑</span><span>时长</span><span>音源 / 格式</span><span></span></div>';
+}
+function isLiked(t) { const k = tkey(t); return state.liked.some(x => tkey(x) === k); }
+function localExists(t) { const k = tkey(t); return state.localTracks.some(x => tkey(x.meta) === k); }
+
+// ---------------------------------------------------------------------------
+// 导航与页面渲染
+// ---------------------------------------------------------------------------
+function navigate(view, opts) {
+  opts = opts || {};
+  if (view === 'playlist') { state.playlistId = opts.id; state.view = 'playlist'; }
+  else if (view === 'results' && !state.searchQuery && !state.searching) { state.view = 'discover'; }
+  else state.view = view;
+  if (view !== 'playlist') state.playlistId = view === 'playlists' ? state.playlistId : state.playlistId;
+  renderNav();
+  renderMain();
+  window.scrollTo({ top: 0, behavior: 'instant' });
+  closeQueueIfMobile();
+}
+function renderNav() {
+  const active = state.view === 'playlist' ? 'playlists' : state.view;
+  $$('.nav-item').forEach(el => el.classList.toggle('active', el.dataset.view === active));
+  updateBadges();
+}
+function setContent(html) { content.innerHTML = html; }
+
+function renderMain() {
+  switch (state.view) {
+    case 'discover': return renderDiscover();
+    case 'results': return renderResults();
+    case 'liked': return renderLiked();
+    case 'playlists': return renderPlaylists();
+    case 'playlist': return renderPlaylistDetail();
+    case 'recent': return renderRecent();
+    case 'local': return renderLocal();
+    default: return renderDiscover();
+  }
+}
+
+function sourceChipsHTML() {
+  return state.sources.map(s => {
+    const on = state.enabled.has(s.id);
+    const st = state.sourceStatus[s.id];
+    let extra = '';
+    if (st && state.view === 'results') {
+      if (st.state === 'loading') extra = '<span class="state spin"></span>';
+      else if (st.state === 'done') extra = '<span class="state">' + st.count + ' 首' + (st.timed_out ? ' · 部分' : '') + '</span>';
+      else if (st.state === 'error') extra = '<span class="state">失败</span>';
+    }
+    return '<button class="src-chip' + (on ? ' on' : '') + '" data-source="' + s.id + '" type="button"><span class="tick"></span>' + esc(s.label) + extra + '</button>';
+  }).join('');
+}
+function renderDiscover() {
+  const hist = state.history.slice(0, 6);
+  setContent(
+    '<section class="hero">' +
+      '<div class="eyebrow">XIANZHU MUSIC · 免费听歌</div>' +
+      '<h2>听见好音乐</h2>' +
+      '<p>输入歌名或歌手，多个音乐源同时为你搜索；在线播放、歌词、歌单收藏、下载到本地离线听，统统一站搞定。</p>' +
+      '<div class="hero-actions">' +
+        '<button class="hero-chip" data-q="周杰伦 晴天">🔥 周杰伦 晴天</button>' +
+        '<button class="hero-chip" data-q="邓紫棋 泡沫">🎵 邓紫棋 泡沫</button>' +
+        '<button class="hero-chip" data-q="陈奕迅 十年">🎧 陈奕迅 十年</button>' +
+      '</div>' +
+    '</section>' +
+    '<div class="source-panel"><span class="sp-label">音乐源（可多选）</span>' + sourceChipsHTML() + '</div>' +
+    '<div class="section-head"><h3>大家都在搜</h3><span class="sub">点击直接搜索</span></div>' +
+    '<div class="hot-grid">' + HOT.map((h, i) => '<button class="hot-tag" data-q="' + esc(h) + '"><span>' + (i + 1) + '</span>' + esc(h) + '</button>').join('') + '</div>' +
+    (hist.length ? '<div class="section-head"><h3>搜索历史</h3><span class="sub"><button class="link-btn" data-action="clear-history">清空</button></span></div><div class="hot-grid">' + hist.map(h => '<button class="hot-tag" data-q="' + esc(h) + '">' + esc(h) + '</button>').join('') + '</div>' : '') +
+    '<div class="section-head"><h3>我的音乐</h3></div>' +
+    '<div class="feature-row">' +
+      '<div class="feature-card" data-goto="liked"><div class="fc-ico">♥</div><b>我的喜欢</b><span>' + (state.liked.length ? state.liked.length + ' 首喜欢的歌曲' : '点亮红心，把喜欢的歌收进来') + '</span></div>' +
+      '<div class="feature-card" data-goto="playlists"><div class="fc-ico">☰</div><b>我的歌单</b><span>' + (state.playlists.length ? state.playlists.length + ' 个歌单' : '按心情创建自己的歌单') + '</span></div>' +
+      '<div class="feature-card" data-goto="local"><div class="fc-ico">⇩</div><b>本地音乐</b><span>' + (state.localTracks.length ? state.localTracks.length + ' 首已下载，离线也能听' : '下载歌曲到本机，没网也能听') + '</span></div>' +
+    '</div>'
+  );
+}
+
+function renderResults() {
+  if (!state.searchQuery && !state.searching) {
+    setContent('<div class="empty-state"><div class="big">⌕</div><h3>还没有搜索</h3><p>在顶部搜索框输入歌名或歌手，开始听歌吧。</p><button class="red-btn" data-goto="discover">去发现音乐</button></div>');
+    return;
+  }
+  setContent(
+    '<div class="page-head"><h2>搜索「' + esc(state.searchQuery) + '」</h2><div class="desc" id="resStatus"></div>' +
+    '<div class="page-actions"><button class="ghost-btn small-btn" data-action="play-all-results">▶ 播放全部</button></div></div>' +
+    '<div class="source-panel"><span class="sp-label">音乐源</span>' + sourceChipsHTML() + '<span class="sp-label" style="margin-left:auto;font-size:12px">切换后重新搜索即可生效</span></div>' +
+    listHeadHTML() + '<div class="track-list" id="resultList"></div>'
+  );
+  updateResultsUI();
+}
+function resultStatusText() {
+  const total = state.results.length;
+  const active = Object.values(state.sourceStatus);
+  const pending = active.filter(s => s.state === 'loading').length;
+  const errors = active.filter(s => s.state === 'error').length;
+  if (state.searching) return '正在搜索… 已找到 ' + total + ' 首' + (pending ? '，' + pending + ' 个源仍在解析' : '');
+  if (!total) return errors ? '各音乐源暂时没有返回结果，请稍后重试或换个关键词' : '没有找到相关歌曲';
+  return '共 ' + total + ' 首' + (errors ? '（' + errors + ' 个源搜索失败）' : '');
+}
+function updateResultsUI() {
+  if (state.view !== 'results') return;
+  const status = $('#resStatus'); if (status) status.textContent = resultStatusText();
+  const list = $('#resultList'); if (!list) return;
+  state.viewItems = state.results.map(t => ({ kind: 'remote', track: t }));
+  if (!state.results.length) {
+    list.innerHTML = state.searching
+      ? '<div class="empty-state"><div class="big"><span class="state spin" style="display:inline-block;width:30px;height:30px;border:3px solid rgba(255,255,255,.2);border-top-color:#ff5968;border-radius:50%"></span></div><h3>正在为你搜索…</h3><p>不同音乐源速度不同，结果会一首一首浮现。</p></div>'
+      : '<div class="empty-state"><div class="big">🎧</div><h3>没有找到相关歌曲</h3><p>试试换个关键词，或者在搜索页多勾选几个音乐源。</p></div>';
+  } else {
+    list.innerHTML = state.results.map((t, i) => rowHTML(t, i, 'remote', { downloaded: localExists(t) })).join('') +
+      (state.searching ? '<div class="list-foot">仍在搜索其它结果…</div>' : '<div class="list-foot">— 已经到底啦 —</div>');
+  }
+  // 更新源 chip 的事件
+  $$('.source-panel .src-chip').forEach(el => el.classList.toggle('on', state.enabled.has(el.dataset.source)));
+}
+
+function renderLiked() {
+  state.viewItems = state.liked.map(t => ({ kind: 'ref', track: t }));
+  setContent(
+    '<div class="page-head"><h2>♥ 我的喜欢</h2><div class="desc">' + (state.liked.length ? state.liked.length + ' 首歌曲' : '还没有喜欢的歌曲') + '</div>' +
+    '<div class="page-actions">' + (state.liked.length ? '<button class="red-btn" data-action="play-all-list">▶ 播放全部</button>' : '') + '</div></div>' +
+    (state.liked.length
+      ? listHeadHTML() + '<div class="track-list">' + state.viewItems.map((it, i) => rowHTML(it.track, i, 'ref', { downloaded: localExists(it.track) })).join('') + '</div>'
+      : '<div class="empty-state"><div class="big">♡</div><h3>还没有喜欢的歌曲</h3><p>在搜索或播放时点一下红心，喜欢的歌就会出现在这里。</p><button class="red-btn" data-goto="discover">去发现音乐</button></div>')
+  );
+}
+
+function renderPlaylists() {
+  const cards = state.playlists.map(p =>
+    '<div class="pl-card" data-playlist="' + esc(p.id) + '">' +
+      '<button class="pl-del" data-act="delete-playlist" data-id="' + esc(p.id) + '" title="删除歌单">✕</button>' +
+      '<div class="pl-cover">' + (p.tracks.length ? '♫' : '＋') + '</div>' +
+      '<h4>' + esc(p.name) + '</h4><p>' + p.tracks.length + ' 首歌曲</p></div>').join('');
+  setContent(
+    '<div class="page-head"><h2>我的歌单</h2><div class="desc">' + (state.playlists.length ? '共 ' + state.playlists.length + ' 个歌单' : '创建歌单，把喜欢的歌按心情分类') + '</div></div>' +
+    '<div class="pl-new"><input id="newPlaylistName" maxlength="20" placeholder="输入新歌单名称…"><button class="red-btn" data-action="create-playlist">＋ 新建歌单</button></div>' +
+    (state.playlists.length
+      ? '<div class="pl-grid" style="margin-top:18px">' + cards + '</div>'
+      : '<div class="empty-state"><div class="big">☰</div><h3>还没有歌单</h3><p>在上方输入名称创建一个歌单，再在歌曲右侧点「＋」把歌加进来。</p></div>')
+  );
+}
+
+function currentPlaylist() { return state.playlists.find(p => p.id === state.playlistId); }
+function renderPlaylistDetail() {
+  const p = currentPlaylist();
+  if (!p) { state.view = 'playlists'; return renderPlaylists(); }
+  state.viewItems = p.tracks.map(t => ({ kind: 'ref', track: t }));
+  setContent(
+    '<div class="page-head"><button class="ghost-btn small-btn" data-goto="playlists">← 全部歌单</button><h2>' + esc(p.name) + '</h2><div class="desc">' + p.tracks.length + ' 首歌曲</div>' +
+    '<div class="page-actions">' + (p.tracks.length ? '<button class="red-btn" data-action="play-all-list">▶ 播放全部</button>' : '') + '<button class="ghost-btn small-btn danger" data-action="delete-current-playlist">删除歌单</button></div></div>' +
+    (p.tracks.length
+      ? listHeadHTML() + '<div class="track-list">' + state.viewItems.map((it, i) => rowHTML(it.track, i, 'ref', { removable: 'rm-playlist', removeTitle: '从歌单移除', downloaded: localExists(it.track) })).join('') + '</div>'
+      : '<div class="empty-state"><div class="big">♫</div><h3>歌单还是空的</h3><p>去搜索歌曲，点歌曲右侧的「＋」把它加到这个歌单里。</p><button class="red-btn" data-goto="discover">去发现音乐</button></div>')
+  );
+}
+
+function renderRecent() {
+  state.viewItems = state.recent.map(r => ({ kind: 'ref', track: r.track || r }));
+  setContent(
+    '<div class="page-head"><h2>最近播放</h2><div class="desc">' + (state.recent.length ? '最近听过 ' + state.recent.length + ' 首' : '还没有播放记录') + '</div>' +
+    '<div class="page-actions">' + (state.recent.length ? '<button class="red-btn" data-action="play-all-list">▶ 播放全部</button><button class="ghost-btn small-btn" data-action="clear-recent">清空记录</button>' : '') + '</div></div>' +
+    (state.recent.length
+      ? listHeadHTML() + '<div class="track-list">' + state.viewItems.map((it, i) => rowHTML(it.track, i, 'ref', { downloaded: localExists(it.track) })).join('') + '</div>'
+      : '<div class="empty-state"><div class="big">◷</div><h3>还没有播放记录</h3><p>听过的歌曲会自动出现在这里，方便随时再听。</p><button class="red-btn" data-goto="discover">去发现音乐</button></div>')
+  );
+}
+
+function renderLocal() {
+  const list = state.localTracks.slice();
+  state.viewItems = list.map(t => ({ kind: 'local', track: t }));
+  const total = list.reduce((a, b) => a + (b.size || (b.blob ? b.blob.size : 0)), 0);
+  setContent(
+    '<div class="page-head"><h2>本地音乐</h2><div class="desc">已下载 ' + list.length + ' 首 · 占用 ' + fmtSize(total) + ' · 存在此设备上，断网也能播放</div>' +
+    '<div class="page-actions">' + (list.length ? '<button class="red-btn" data-action="play-all-list">▶ 播放全部</button>' : '') + '</div></div>' +
+    (list.length
+      ? listHeadHTML() + '<div class="track-list">' + state.viewItems.map((it, i) => rowHTML(it.track, i, 'local', { removable: 'rm-local', removeTitle: '从本地音乐库删除' })).join('') + '</div>'
+      : '<div class="empty-state"><div class="big">⇩</div><h3>本地音乐库还是空的</h3><p>在搜索结果的歌曲右侧点下载按钮，音频会保存到这台设备上；之后即使没有网络也能播放。</p><button class="red-btn" data-goto="discover">去发现音乐</button></div>')
+  );
+}
+
+// ---------------------------------------------------------------------------
+// 搜索（SSE）
+// ---------------------------------------------------------------------------
+function normalizeTrack(t) {
+  if (!t.cover_url && t.token) t.cover_url = '/api/cover/' + t.token;
+  return t;
+}
+function doSearch(q) {
+  q = String(q || '').trim();
+  if (!q) { toast('请输入歌名、歌手或专辑'); return; }
+  const enabled = state.sources.filter(s => state.enabled.has(s.id)).map(s => s.id);
+  if (!enabled.length) { toast('请至少选择一个音乐源'); return; }
+  if (state.es) { try { state.es.close(); } catch (e) {} state.es = null; }
+  $('#searchInput').value = q;
+  state.searchQuery = q; state.searching = true; state.results = []; state.viewItems = []; state.sourceStatus = {};
+  state.history = [q].concat(state.history.filter(x => x !== q)).slice(0, 12); LS.set('xz_history', state.history);
+  enabled.forEach(id => { state.sourceStatus[id] = { state: 'loading' }; });
+  navigate('results');
+  const qs = new URLSearchParams({ q: q, sources: enabled.join(',') });
+  let es;
+  try { es = new EventSource('/api/search?' + qs.toString()); }
+  catch (e) { state.searching = false; toast('搜索连接失败'); updateResultsUI(); return; }
+  state.es = es;
+  const mine = () => state.es === es;
+  es.addEventListener('result', ev => {
+    if (!mine()) return;
+    let t; try { t = JSON.parse(ev.data); } catch (e) { return; }
+    normalizeTrack(t);
+    if (!state.results.some(x => x.token === t.token)) { state.results.push(t); state.tokenCache.set(tkey(t), t); }
+    updateResultsUI();
+  });
+  es.addEventListener('source_start', ev => {
+    if (!mine()) return;
+    try { const d = JSON.parse(ev.data); state.sourceStatus[d.source] = { state: 'loading' }; } catch (e) {}
+    updateResultsUI();
+  });
+  es.addEventListener('source_done', ev => {
+    if (!mine()) return;
+    try { const d = JSON.parse(ev.data); state.sourceStatus[d.source] = { state: 'done', count: d.count, timed_out: !!d.timed_out }; } catch (e) {}
+    updateResultsUI();
+  });
+  es.addEventListener('source_error', ev => {
+    if (!mine()) return;
+    try { const d = JSON.parse(ev.data); state.sourceStatus[d.source] = { state: 'error' }; } catch (e) {}
+    updateResultsUI();
+  });
+  es.addEventListener('done', () => {
+    if (!mine()) return;
+    state.searching = false;
+    try { es.close(); } catch (e) {}
+    state.es = null;
+    if (state.view === 'results') renderResults();
+  });
+  es.onerror = () => {
+    if (!mine()) return;
+    try { es.close(); } catch (e) {}
+    if (state.searching) {
+      state.searching = false; state.es = null;
+      Object.keys(state.sourceStatus).forEach(k => { if (state.sourceStatus[k].state === 'loading') state.sourceStatus[k] = { state: 'error' }; });
+      updateResultsUI();
+      if (!state.results.length) toast('搜索连接中断，请检查网络后重试');
+    }
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 解析 & 播放
+// ---------------------------------------------------------------------------
+async function resolveTrack(ref) {
+  const key = tkey(ref);
+  const cached = state.tokenCache.get(key);
+  if (cached && cached.token) return cached;
+  const qs = new URLSearchParams({ name: ref.song_name || '', singers: ref.singers || '', source: ref.source || 'MiguMusicClient' });
+  const resp = await fetch('/api/resolve?' + qs.toString(), { cache: 'no-store' });
+  if (!resp.ok) {
+    let msg = '没有找到可播放的音源';
+    try { const j = await resp.json(); if (j.error === 'not_found') msg = '这首歌暂时没找到可播放的音源，可以试试重新搜索'; } catch (e) {}
+    throw new Error(msg);
+  }
+  const t = normalizeTrack(await resp.json());
+  state.tokenCache.set(key, t);
+  return t;
+}
+
+function addRecent(meta) {
+  const key = tkey(meta);
+  state.recent = [{ track: refOf(meta), at: Date.now() }].concat(state.recent.filter(r => tkey(r.track || r) !== key)).slice(0, 100);
+  persistState();
+}
+
+function updateNowPlaying() {
+  const cur = state.current;
+  const meta = cur ? cur.meta : null;
+  $('#npTitle').textContent = meta ? meta.song_name : '未在播放';
+  $('#npArtist').textContent = meta ? meta.singers : '选一首歌开始';
+  $('#npSrc').textContent = meta ? (cur.kind === 'local' ? '本地' : ((meta.ext || '').toUpperCase() + (meta.source_label ? ' · ' + meta.source_label : ''))) : '';
+  const src = cur ? (cur.kind === 'local' ? (cur.track.cover_data || '') : (cur.track.token ? '/api/cover/' + encodeURIComponent(cur.track.token) : '')) : '';
+  [['#npCover', '#npFallback'], ['#lyCover', '.np-fallback']].forEach(pair => {
+    const img = $(pair[0]);
+    const fb = img && img.parentElement ? img.parentElement.querySelector('.np-fallback') : null;
+    if (!img) return;
+    if (src) { img.src = src; img.hidden = false; if (fb) fb.style.display = 'none'; }
+    else { img.removeAttribute('src'); img.hidden = true; if (fb) fb.style.display = ''; }
+  });
+  const liked = meta && cur.kind !== 'local' && isLiked(meta);
+  $('#npLike').classList.toggle('liked', !!liked);
+  $('#npLike').textContent = liked ? '♥' : '♡';
+  $('#npLike').title = cur && cur.kind === 'local' ? '本地歌曲' : (liked ? '取消喜欢' : '喜欢');
+  $('#lyTitle').textContent = meta ? meta.song_name : '未在播放';
+  $('#lyArtist').textContent = meta ? meta.singers + (meta.album ? ' · ' + meta.album : '') : '';
+  const bg = $('#lyricsBg');
+  bg.style.backgroundImage = '';
+  document.title = meta ? (meta.song_name + ' - ' + meta.singers + ' · 弦柱') : '弦柱 · 听见好音乐';
+  updateMediaSession();
+}
+function updatePlayUI() {
+  const playing = !audio.paused && !audio.ended && !!state.current;
+  // 注意：SVG 元素没有 HTMLElement.hidden 的属性反射，必须直接操作 hidden 属性
+  const setHidden = (el, hide) => { if (!el) return; if (hide) el.setAttribute('hidden', ''); else el.removeAttribute('hidden'); };
+  setHidden($('#playBtn .ic-play'), playing);
+  setHidden($('#playBtn .ic-pause'), !playing);
+  $('#playBtn').setAttribute('aria-label', playing ? '暂停' : '播放');
+  $('#lyPlay').textContent = playing ? '⏸' : '▶';
+  $('#discBtn').classList.toggle('spinning', playing);
+  $$('#content .track-row').forEach(row => {
+    const item = state.viewItems[+row.dataset.idx];
+    const on = item && state.current && tkey(item.kind === 'local' ? item.track.meta : item.track) === tkey(state.current.meta);
+    row.classList.toggle('active', !!on);
+    row.classList.toggle('is-playing', !!(on && playing));
+  });
+  if ('mediaSession' in navigator) { try { navigator.mediaSession.playbackState = playing ? 'playing' : 'paused'; } catch (e) {} }
+  updateNowPlaying();
+}
+function updateMediaSession() {
+  if (!('mediaSession' in navigator)) return;
+  const cur = state.current; if (!cur) return;
+  const meta = cur.meta;
+  try {
+    let artwork = [];
+    const src = cur.kind === 'local' ? cur.track.cover_data : (cur.track.token ? '/api/cover/' + cur.track.token : '');
+    if (src) artwork = [{ src: new URL(src, location.href).href }];
+    navigator.mediaSession.metadata = new MediaMetadata({ title: meta.song_name, artist: meta.singers, album: meta.album || '弦柱', artwork: artwork });
+  } catch (e) {}
+}
+if ('mediaSession' in navigator) {
+  const ms = navigator.mediaSession;
+  const safe = (a, f) => { try { ms.setActionHandler(a, f); } catch (e) {} };
+  safe('play', () => { if (audio.paused) audio.play().catch(() => {}); });
+  safe('pause', () => audio.pause());
+  safe('previoustrack', () => playPrev());
+  safe('nexttrack', () => playNext(false));
+  safe('seekto', d => { if (d && d.seekTime != null && isFinite(d.seekTime)) audio.currentTime = d.seekTime; });
+}
+
+function playRemote(track) {
+  state.retried = false;
+  state.current = { kind: 'remote', meta: refOf(track), track: track };
+  state.lyricFor = null; state.lyrics = []; state.lyricIndex = -1;
+  audio.src = '/api/stream/' + encodeURIComponent(track.token);
+  audio.load();
+  state.tokenCache.set(tkey(track), track);
+  addRecent(refOf(track));
+  loadLyrics(track);
+  audio.play().catch(err => {
+    if (err && err.name !== 'AbortError') { toast('播放失败：' + (err.message || err)); }
+  });
+  updatePlayUI(); refreshRowMeta();
+  if (state.view === 'liked' || state.view === 'recent' || state.view === 'playlist') renderMain();
+}
+function playLocal(item) {
+  state.retried = false;
+  state.current = { kind: 'local', meta: refOf(item.meta), track: item };
+  state.lyricFor = null; state.lyrics = []; state.lyricIndex = -1;
+  audio.src = localUrl(item);
+  audio.load();
+  loadLyrics(null);
+  audio.play().catch(err => { if (err && err.name !== 'AbortError') toast('播放失败：' + (err.message || err)); });
+  updatePlayUI(); refreshRowMeta();
+  if (state.view === 'local') renderMain();
+}
+async function playRef(ref) {
+  // 解析中状态
+  state.current = { kind: 'remote', meta: refOf(ref), track: { token: '' } };
+  state.lyrics = []; state.lyricIndex = -1; loadLyrics(null);
+  $('#npTitle').textContent = ref.song_name || '正在解析…'; $('#npArtist').textContent = '正在其他音源中寻找可播放版本…';
+  $('#npSrc').textContent = '解析中'; $('#npCover').hidden = true; $('#npFallback').style.display = '';
+  try {
+    const t = await resolveTrack(ref);
+    playRemote(t);
+  } catch (e) {
+    toast(e.message || '解析失败');
+    state.current = null; updatePlayUI();
+  }
+}
+function queueItemFor(kind, track) { return { kind: kind, track: track }; }
+function playQueueItem(i) {
+  if (i < 0 || i >= state.queue.length) return;
+  state.index = i;
+  const q = state.queue[i];
+  if (q.kind === 'remote') playRemote(q.track);
+  else if (q.kind === 'local') playLocal(q.track);
+  else playRef(q.track).then(() => { if (state.current && state.current.kind === 'remote' && state.current.track && state.current.track.token) state.queue[i] = { kind: 'remote', track: state.current.track }; });
+  renderQueue();
+}
+function playViewItem(idx) {
+  const item = state.viewItems[idx]; if (!item) return;
+  state.queue = state.viewItems.map(v => queueItemFor(v.kind, v.track));
+  playQueueItem(idx);
+}
+function playAllView() {
+  if (!state.viewItems.length) return;
+  state.queue = state.viewItems.map(v => queueItemFor(v.kind, v.track));
+  playQueueItem(0);
+}
+function playNext(auto) {
+  const n = state.queue.length; if (!n) return;
+  if (auto && state.mode === 'one') { try { audio.currentTime = 0; } catch (e) {} audio.play().catch(() => {}); return; }
+  let i;
+  if (state.mode === 'shuffle' && n > 1) { i = state.index; while (i === state.index) i = Math.floor(Math.random() * n); }
+  else { i = state.index + 1; if (i >= n) i = 0; }
+  playQueueItem(i);
+}
+function playPrev() {
+  if (!state.queue.length) return;
+  if (audio.currentTime > 3) { try { audio.currentTime = 0; } catch (e) {} return; }
+  let i = state.index - 1; if (i < 0) i = state.queue.length - 1;
+  playQueueItem(i);
+}
+function togglePlay() {
+  if (!state.current) {
+    if (state.viewItems.length) { playViewItem(0); return; }
+    if (state.results.length) { navigate('results'); return; }
+    toast('先从搜索或列表里选一首歌吧'); return;
+  }
+  if (!audio.src) return;
+  if (audio.paused || audio.ended) audio.play().catch(err => toast('播放失败：' + (err.message || err)));
+  else audio.pause();
+}
+
+// 音频事件
+audio.addEventListener('play', () => updatePlayUI());
+audio.addEventListener('pause', () => updatePlayUI());
+audio.addEventListener('loadedmetadata', () => {
+  if (isFinite(audio.duration)) {
+    $('#durTime').textContent = fmtTime(audio.duration);
+    $('#lyDur').textContent = fmtTime(audio.duration);
+  }
+  updateNowPlaying();
+});
+audio.addEventListener('timeupdate', () => {
+  const d = audio.duration;
+  if (d && isFinite(d)) {
+    const p = Math.min(1000, Math.round(audio.currentTime / d * 1000));
+    $('#seek').value = p; paintRange($('#seek'));
+    $('#lySeek').value = p; paintRange($('#lySeek'));
+    $('#curTime').textContent = fmtTime(audio.currentTime);
+    $('#lyCur').textContent = fmtTime(audio.currentTime);
+  }
+  syncLyrics();
+});
+audio.addEventListener('ended', () => playNext(true));
+audio.addEventListener('error', () => {
+  if (!state.current) return;
+  const cur = state.current;
+  if (cur.kind === 'remote' && !state.retried && cur.meta) {
+    state.retried = true;
+    state.tokenCache.delete(tkey(cur.meta));
+    playRef(cur.meta);
+    return;
+  }
+  if (cur.kind === 'local') toast('本地文件无法播放，可能已损坏');
+  else toast('播放失败：音源失效或格式不受支持');
+  updatePlayUI();
+});
+
+// ---------------------------------------------------------------------------
+// 喜欢 / 歌单 / 本地
+// ---------------------------------------------------------------------------
+function toggleLike(track) {
+  if (!track) return;
+  const key = tkey(track);
+  if (isLiked(track)) { state.liked = state.liked.filter(x => tkey(x) !== key); toast('已取消喜欢'); }
+  else { state.liked.unshift(refOf(track)); toast('已添加到「我的喜欢」'); }
+  persistState(); updateBadges(); updateNowPlaying();
+  if (state.view === 'liked') { renderMain(); }
+  else $$('#content .track-row').forEach(row => {
+    const item = state.viewItems[+row.dataset.idx]; if (!item) return;
+    const meta = item.kind === 'local' ? item.track.meta : item.track;
+    if (tkey(meta) !== key) return;
+    const btn = row.querySelector('[data-act="like"]'); if (btn) { const l = isLiked(meta); btn.classList.toggle('liked', l); btn.textContent = l ? '♥' : '♡'; btn.title = l ? '取消喜欢' : '喜欢'; }
+  });
+}
+function openPlaylistModal(track) {
+  state.pmTrack = refOf(track);
+  $('#pmTrack').textContent = state.pmTrack.song_name + ' - ' + state.pmTrack.singers;
+  renderPmList();
+  $('#pmNewName').value = '';
+  $('#playlistModal').hidden = false;
+  setTimeout(() => { try { $('#pmNewName').focus(); } catch (e) {} }, 50);
+}
+function renderPmList() {
+  const list = $('#pmList');
+  if (!state.playlists.length) { list.innerHTML = '<div class="pm-empty">还没有歌单，在下方新建一个吧</div>'; return; }
+  const key = state.pmTrack ? tkey(state.pmTrack) : '';
+  list.innerHTML = state.playlists.map(p => {
+    const has = p.tracks.some(t => tkey(t) === key);
+    return '<button class="pm-item" data-pm="' + esc(p.id) + '"><span class="pm-n">' + esc(p.name) + '</span><span class="pm-c">' + (has ? '已在歌单中' : p.tracks.length + ' 首') + '</span></button>';
+  }).join('');
+}
+function addTrackToPlaylist(pid, ref) {
+  const p = state.playlists.find(x => x.id === pid); if (!p) return false;
+  const key = tkey(ref);
+  if (p.tracks.some(t => tkey(t) === key)) { toast('这首歌已经在歌单「' + p.name + '」里了'); return false; }
+  p.tracks.unshift(refOf(ref)); persistState(); updateBadges();
+  toast('已添加到歌单「' + p.name + '」'); return true;
+}
+function createPlaylist(name, track) {
+  name = String(name || '').trim();
+  if (!name) { toast('请输入歌单名称'); return null; }
+  if (state.playlists.some(p => p.name === name)) { toast('已经有同名歌单了'); return null; }
+  const p = { id: uid(), name: name.slice(0, 20), tracks: [], created: Date.now() };
+  if (track) p.tracks.push(refOf(track));
+  state.playlists.unshift(p); persistState(); updateBadges();
+  return p;
+}
+
+async function exportLocal(item) {
+  try {
+    const a = document.createElement('a');
+    a.href = localUrl(item);
+    a.download = (item.meta.singers ? item.meta.singers + ' - ' : '') + item.meta.song_name + (item.meta.ext ? '.' + item.meta.ext : '.mp3');
+    document.body.appendChild(a); a.click(); a.remove();
+    toast('已开始导出：' + a.download);
+  } catch (e) { toast('导出失败'); }
+}
+
+async function downloadTrack(item, btn) {
+  if (item.kind === 'local') { exportLocal(item.track); return; }
+  const key = tkey(item.track);
+  if (state.downloading.has(key)) { toast('这首歌正在下载中…'); return; }
+  state.downloading.add(key);
+  if (btn) btn.classList.add('busy');
+  try {
+    const remote = item.kind === 'remote' ? item.track : await resolveTrack(item.track);
+    const resp = await fetch('/api/stream/' + encodeURIComponent(remote.token));
+    if (!resp.ok || !resp.body) throw new Error('音频源暂时不可用');
+    const total = +(resp.headers.get('Content-Length') || 0);
+    const reader = resp.body.getReader();
+    const chunks = []; let received = 0; let last = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value); received += value.length;
+      const now = Date.now();
+      if (now - last > 350) { last = now; const pct = total ? ' ' + Math.floor(received / total * 100) + '%' : ''; toast('正在下载「' + remote.song_name + '」' + fmtSize(received) + (total ? ' / ' + fmtSize(total) : '') + pct, 800); }
+    }
+    if (!chunks.length) throw new Error('下载内容为空');
+    const mime = { mp3: 'audio/mpeg', flac: 'audio/flac', wav: 'audio/wav', m4a: 'audio/mp4', aac: 'audio/aac', ogg: 'audio/ogg', opus: 'audio/ogg' }[remote.ext] || 'application/octet-stream';
+    const blob = new Blob(chunks, { type: mime });
+    let coverData = '';
+    try {
+      const cr = await fetch('/api/cover/' + encodeURIComponent(remote.token));
+      if (cr.ok) { const cb = await cr.blob(); coverData = await new Promise(res => { const fr = new FileReader(); fr.onload = () => res(fr.result); fr.onerror = () => res(''); fr.readAsDataURL(cb); }); }
+    } catch (e) {}
+    const meta = refOf(remote);
+    const existing = state.localTracks.find(x => tkey(x.meta) === key);
+    const itemLocal = { id: existing ? existing.id : 'local-' + uid(), meta: meta, blob: blob, size: blob.size, saved_at: Date.now(), cover_data: coverData || (existing && existing.cover_data) || '' };
+    await putLocalTrack(itemLocal);
+    toast('「' + remote.song_name + '」已保存到本地音乐库');
+    if (state.view === 'local') renderMain();
+    else $$('#content .track-row').forEach(row => {
+      const it = state.viewItems[+row.dataset.idx]; if (!it) return;
+      const m = it.kind === 'local' ? it.track.meta : it.track;
+      if (tkey(m) === key) { const b = row.querySelector('[data-act="download"]'); if (b) { b.classList.add('dl-ok'); b.title = '已在本机'; } }
+    });
+  } catch (e) {
+    toast('下载失败：' + (e.message || e));
+  } finally {
+    state.downloading.delete(key);
+    if (btn) btn.classList.remove('busy');
+    if (state.view === 'local') renderMain();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 歌词
+// ---------------------------------------------------------------------------
+function parseLrc(text) {
+  if (!text) return [];
+  const out = [];
+  const lines = String(text).split(/\r?\n/);
+  for (const line of lines) {
+    const times = [];
+    const re = /\[(\d{1,2}):(\d{1,2})(?:[.:](\d{1,3}))?\]/g;
+    let m;
+    while ((m = re.exec(line))) {
+      let frac = m[3] ? parseInt(m[3], 10) : 0;
+      if (m[3] && m[3].length === 2) frac *= 10; else if (m[3] && m[3].length === 1) frac *= 100;
+      times.push(parseInt(m[1], 10) * 60 + parseInt(m[2], 10) + frac / 1000);
+    }
+    const txt = line.replace(/\[[^\]]*\]/g, '').trim();
+    if (times.length && txt) times.forEach(t => out.push({ t: t, text: txt }));
+  }
+  out.sort((a, b) => a.t - b.t);
+  return out;
+}
+async function loadLyrics(track) {
+  state.lyrics = []; state.lyricIndex = -1; state.lyricFor = track ? track.token : null;
+  const scroll = $('#lyricsScroll');
+  if (!track || !track.token) { scroll.innerHTML = '<div class="ly-empty">' + (state.current && state.current.kind === 'local' ? '本地音乐暂无歌词' : '正在播放，歌词加载中…') + '</div>'; return; }
+  scroll.innerHTML = '<div class="ly-empty">歌词加载中…</div>';
+  try {
+    const r = await fetch('/api/lyric/' + encodeURIComponent(track.token));
+    const j = await r.json();
+    if (!state.current || state.lyricFor !== track.token) return;
+    state.lyrics = parseLrc(j.lyric || '');
+    if (!state.lyrics.length) { scroll.innerHTML = '<div class="ly-empty">' + (j.expired ? '歌词已过期，重新播放可恢复' : '这首暂时没有歌词') + '</div>'; return; }
+    scroll.innerHTML = state.lyrics.map((l, i) => '<div class="ly-line" data-i="' + i + '">' + esc(l.text) + '</div>').join('');
+    state.lyricIndex = -1; syncLyrics(true);
+  } catch (e) { scroll.innerHTML = '<div class="ly-empty">歌词加载失败</div>'; }
+}
+function syncLyrics(force) {
+  if (!state.lyrics.length) return;
+  const t = audio.currentTime + 0.15;
+  let idx = -1;
+  for (let i = 0; i < state.lyrics.length; i++) { if (state.lyrics[i].t <= t) idx = i; else break; }
+  if (!force && idx === state.lyricIndex) return;
+  state.lyricIndex = idx;
+  const lines = $$('#lyricsScroll .ly-line');
+  lines.forEach((el, i) => { el.classList.toggle('cur', i === idx); el.classList.toggle('near', Math.abs(i - idx) === 1); });
+  if (idx >= 0 && lines[idx]) {
+    const sc = $('#lyricsScroll');
+    const top = lines[idx].offsetTop - sc.clientHeight / 2 + lines[idx].clientHeight / 2;
+    try { sc.scrollTo({ top: Math.max(0, top), behavior: 'smooth' }); } catch (e) { sc.scrollTop = Math.max(0, top); }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 队列 / 面板
+// ---------------------------------------------------------------------------
+function renderQueue() {
+  const list = $('#queueList'); if (!list) return;
+  $('#queueCount').textContent = state.queue.length + ' 首';
+  if (!state.queue.length) { list.innerHTML = '<div class="pm-empty">播放列表是空的</div>'; return; }
+  list.innerHTML = state.queue.map((q, i) => {
+    const m = q.kind === 'local' ? q.track.meta : q.track;
+    return '<div class="q-row' + (i === state.index ? ' cur' : '') + '" data-qi="' + i + '"><span class="qi">' + (i === state.index ? '♪' : (i + 1)) + '</span><span class="qt">' + esc(m.song_name) + ' <span style="color:#777;font-size:12px">- ' + esc(m.singers) + '</span></span><button class="qx" data-qx="' + i + '" title="移出列表">✕</button></div>';
+  }).join('');
+}
+function openQueue() {
+  if (!state.queue.length) { toast('播放列表还是空的'); return; }
+  renderQueue(); $('#queueDrawer').hidden = false;
+}
+function closeQueue() { $('#queueDrawer').hidden = true; }
+function closeQueueIfMobile() { if (window.innerWidth <= 860) closeQueue(); }
+function openLyrics() {
+  const p = $('#lyricsPanel'); p.hidden = false;
+  requestAnimationFrame(() => p.classList.add('open'));
+  syncLyrics(true);
+}
+function closeLyrics() {
+  const p = $('#lyricsPanel'); p.classList.remove('open');
+  setTimeout(() => { p.hidden = true; }, 300);
+}
+
+// ---------------------------------------------------------------------------
+// 进度条 / 音量
+// ---------------------------------------------------------------------------
+function paintRange(el) {
+  const min = +el.min || 0, max = +el.max || 100;
+  const v = max > min ? ((+el.value - min) / (max - min)) * 100 : 0;
+  el.style.setProperty('--p', Math.max(0, Math.min(100, v)) + '%');
+}
+function seekToRange(el) {
+  if (!audio.duration || !isFinite(audio.duration)) return;
+  const v = +el.value / 1000;
+  try { audio.currentTime = v * audio.duration; } catch (e) {}
+  paintRange(el);
+  $('#curTime').textContent = fmtTime(audio.currentTime);
+  $('#lyCur').textContent = fmtTime(audio.currentTime);
+}
+
+// ---------------------------------------------------------------------------
+// 事件绑定
+// ---------------------------------------------------------------------------
+function bindEvents() {
+  // 导航
+  $$('.nav-item[data-view]').forEach(el => el.addEventListener('click', () => navigate(el.dataset.view)));
+  // 搜索
+  $('#searchForm').addEventListener('submit', e => { e.preventDefault(); doSearch($('#searchInput').value); });
+  // 内容区事件（委托）
+  content.addEventListener('click', e => {
+    const t = e.target;
+    const chip = t.closest('.src-chip'); if (chip) { toggleSource(chip.dataset.source); return; }
+    const qel = t.closest('[data-q]'); if (qel) { doSearch(qel.dataset.q); return; }
+    const goto = t.closest('[data-goto]'); if (goto) { navigate(goto.dataset.goto); return; }
+    const action = t.closest('[data-action]'); if (action) { handleAction(action); return; }
+    const card = t.closest('.pl-card');
+    if (card) {
+      if (t.closest('[data-act="delete-playlist"]')) { e.stopPropagation(); confirmDeletePlaylist(t.closest('[data-act="delete-playlist"]').dataset.id); return; }
+      state.playlistId = card.dataset.playlist; navigate('playlist', { id: state.playlistId }); return;
+    }
+    const row = t.closest('.track-row'); if (!row) return;
+    const idx = +row.dataset.idx; const item = state.viewItems[idx]; if (!item) return;
+    const act = t.closest('[data-act]');
+    if (act) { handleRowAction(act.dataset.act, item, idx, act); return; }
+    playViewItem(idx);
+  });
+  content.addEventListener('keydown', e => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const row = e.target.closest && e.target.closest('.track-row'); if (!row) return;
+    e.preventDefault(); playViewItem(+row.dataset.idx);
+  });
+  // 播放器
+  $('#playBtn').addEventListener('click', togglePlay);
+  $('#lyPlay').addEventListener('click', togglePlay);
+  $('#prevBtn').addEventListener('click', playPrev);
+  $('#lyPrev').addEventListener('click', playPrev);
+  $('#nextBtn').addEventListener('click', () => playNext(false));
+  $('#lyNext').addEventListener('click', () => playNext(false));
+  $('#modeBtn').addEventListener('click', () => {
+    state.mode = state.mode === 'loop' ? 'one' : state.mode === 'one' ? 'shuffle' : 'loop';
+    LS.set('xz_mode', state.mode); updateModeUI(); toast('播放模式：' + MODE_TEXT[state.mode]);
+  });
+  $('#npLike').addEventListener('click', () => {
+    if (!state.current) return;
+    if (state.current.kind === 'local') { toast('本地歌曲无需收藏，它已经在本地音乐库里啦'); return; }
+    toggleLike(state.current.meta);
+  });
+  $('#seek').addEventListener('input', e => seekToRange(e.target));
+  $('#lySeek').addEventListener('input', e => seekToRange(e.target));
+  $('#volume').addEventListener('input', e => { audio.volume = Math.max(0, Math.min(1, +e.target.value / 100)); paintRange(e.target); LS.set('xz_volume', +e.target.value); });
+  $('#lyricsBtn').addEventListener('click', openLyrics);
+  $('#discBtn').addEventListener('click', openLyrics);
+  $('#lyricsClose').addEventListener('click', closeLyrics);
+  $('#queueBtn').addEventListener('click', () => { if ($('#queueDrawer').hidden) openQueue(); else closeQueue(); });
+  $('#queueClose').addEventListener('click', closeQueue);
+  $('#queueList').addEventListener('click', e => {
+    const row = e.target.closest('.q-row'); if (!row) return;
+    const idx = +row.dataset.qi;
+    const x = e.target.closest('[data-qx]');
+    if (x) {
+      e.stopPropagation();
+      const curRemoved = idx === state.index;
+      state.queue.splice(idx, 1);
+      if (idx < state.index) state.index--;
+      else if (curRemoved) state.index = Math.min(state.index, state.queue.length - 1);
+      renderQueue(); updatePlayUI();
+      if (curRemoved && state.queue.length && state.index >= 0) { /* keep current playing, next uses updated index */ }
+      return;
+    }
+    playQueueItem(idx);
+  });
+  $('#dlBtn').addEventListener('click', () => {
+    if (!state.current) { toast('还没有正在播放的歌曲'); return; }
+    if (state.current.kind === 'local') { exportLocal(state.current.track); return; }
+    const q = { kind: 'remote', track: state.current.track };
+    if (!q.track || !q.track.token) { toast('歌曲还在解析中，请稍候'); return; }
+    // 找到对应按钮做 busy 动画
+    downloadTrack(q, null);
+  });
+  // 歌单弹窗
+  $('#pmClose').addEventListener('click', () => { $('#playlistModal').hidden = true; });
+  $('#playlistModal').addEventListener('click', e => { if (e.target.id === 'playlistModal') $('#playlistModal').hidden = true; });
+  $('#pmList').addEventListener('click', e => {
+    const b = e.target.closest('[data-pm]'); if (!b || !state.pmTrack) return;
+    if (addTrackToPlaylist(b.dataset.pm, state.pmTrack)) { $('#playlistModal').hidden = true; if (state.view === 'playlist' || state.view === 'playlists') renderMain(); }
+  });
+  $('#pmCreate').addEventListener('click', () => {
+    const name = $('#pmNewName').value;
+    if (!state.pmTrack) return;
+    const p = createPlaylist(name, state.pmTrack);
+    if (p) { toast('已创建歌单「' + p.name + '」并添加歌曲'); $('#playlistModal').hidden = true; if (state.view === 'playlists' || state.view === 'playlist') renderMain(); }
+  });
+  $('#pmNewName').addEventListener('keydown', e => { if (e.key === 'Enter') $('#pmCreate').click(); });
+  // 通用确认弹窗
+  $('#cmCancel').addEventListener('click', () => { $('#confirmModal').hidden = true; state.pmConfirm = null; });
+  $('#confirmModal').addEventListener('click', e => { if (e.target.id === 'confirmModal') { $('#confirmModal').hidden = true; state.pmConfirm = null; } });
+  $('#cmOk').addEventListener('click', () => { const fn = state.pmConfirm; $('#confirmModal').hidden = true; state.pmConfirm = null; if (fn) fn(); });
+  // 键盘
+  document.addEventListener('keydown', e => {
+    const tg = e.target;
+    if (tg && (/^(INPUT|TEXTAREA|SELECT)$/.test(tg.tagName))) return;
+    if (e.key === 'Escape') { if (!$('#playlistModal').hidden) $('#playlistModal').hidden = true; else if (!$('#confirmModal').hidden) { $('#confirmModal').hidden = true; state.pmConfirm = null; } else if (!$('#lyricsPanel').hidden) closeLyrics(); else closeQueue(); return; }
+    if (e.code === 'Space') { e.preventDefault(); togglePlay(); }
+    else if (e.altKey && e.code === 'ArrowRight') { e.preventDefault(); playNext(false); }
+    else if (e.altKey && e.code === 'ArrowLeft') { e.preventDefault(); playPrev(); }
+  });
+  window.addEventListener('resize', () => { if (window.innerWidth > 860) { /* keep drawer */ } });
+  window.addEventListener('beforeunload', () => { if (state.es) try { state.es.close(); } catch (e) {} });
+}
+
+function toggleSource(id) {
+  if (state.enabled.has(id)) { if (state.enabled.size <= 1) { toast('至少保留一个音乐源'); return; } state.enabled.delete(id); }
+  else state.enabled.add(id);
+  LS.set('xz_enabled', Array.from(state.enabled));
+  // 只更新界面上的 chips active 状态（不打断当前搜索）
+  $$('.src-chip').forEach(el => el.classList.toggle('on', state.enabled.has(el.dataset.source)));
+}
+
+function handleAction(btn) {
+  const action = btn.dataset.action;
+  if (action === 'play-all-results') { playAllView(); }
+  else if (action === 'play-all-list') { playAllView(); }
+  else if (action === 'clear-history') { state.history = []; LS.set('xz_history', []); renderMain(); toast('搜索历史已清空'); }
+  else if (action === 'create-playlist') {
+    const p = createPlaylist($('#newPlaylistName').value, null);
+    if (p) { toast('已创建歌单「' + p.name + '」'); renderMain(); }
+  }
+  else if (action === 'clear-recent') { confirmDialog('清空最近播放', '确定要清空最近播放记录吗？', () => { state.recent = []; persistState(); renderMain(); toast('已清空最近播放'); }); }
+  else if (action === 'delete-current-playlist') { const p = currentPlaylist(); if (p) confirmDeletePlaylist(p.id, true); }
+}
+
+function confirmDialog(title, text, onOk) {
+  $('#cmTitle').textContent = title; $('#cmText').textContent = text;
+  state.pmConfirm = onOk; $('#confirmModal').hidden = false;
+}
+function confirmDeletePlaylist(id, fromDetail) {
+  const p = state.playlists.find(x => x.id === id); if (!p) return;
+  confirmDialog('删除歌单', '确定要删除歌单「' + p.name + '」吗？歌单里的收藏记录会一起删除，但不会删除本地已下载的音频文件。', () => {
+    state.playlists = state.playlists.filter(x => x.id !== id);
+    persistState(); updateBadges(); toast('已删除歌单');
+    if (fromDetail || state.view === 'playlist') navigate('playlists'); else renderMain();
+  });
+}
+
+function handleRowAction(act, item, idx, btn) {
+  const track = item.kind === 'local' ? item.track.meta : item.track;
+  if (act === 'like') { toggleLike(track); return; }
+  if (act === 'playlist') { openPlaylistModal(track); return; }
+  if (act === 'download' || act === 'export') { downloadTrack(item, btn); return; }
+  if (act === 'rm-playlist') {
+    const p = currentPlaylist(); if (!p) return;
+    p.tracks.splice(idx, 1); persistState(); updateBadges(); toast('已从歌单移除'); renderMain(); return;
+  }
+  if (act === 'rm-local') {
+    const loc = state.localTracks.find(x => x.id === item.track.id); if (!loc) return;
+    confirmDialog('删除本地歌曲', '确定要从本地音乐库删除「' + loc.meta.song_name + '」吗？删除后需要重新下载才能离线播放。', () => {
+      if (state.current && state.current.kind === 'local' && state.current.track.id === loc.id) { try { audio.pause(); } catch (e) {} audio.removeAttribute('src'); audio.load(); state.current = null; updatePlayUI(); }
+      removeLocalTrack(loc.id).then(() => toast('已从本地音乐库删除'));
+    });
+    return;
+  }
+}
+
+function refreshRowMeta() {
+  // 播放态切换后刷新当前列表中的高亮、喜欢按钮（避免整页重绘）
+  updatePlayUI();
+}
+
+function updateModeUI() {
+  $('#modeBtn').textContent = MODE_ICON[state.mode] || '↻';
+  $('#modeBtn').title = '播放模式：' + (MODE_TEXT[state.mode] || '列表循环');
+}
+
+// ---------------------------------------------------------------------------
+// 启动
+// ---------------------------------------------------------------------------
+async function init() {
+  bindEvents();
+  // 音量、模式
+  const vol = LS.get('xz_volume', 100);
+  audio.volume = Math.max(0, Math.min(1, (+vol || 100) / 100));
+  $('#volume').value = Math.max(0, Math.min(100, +vol || 100));
+  paintRange($('#volume')); paintRange($('#seek')); paintRange($('#lySeek'));
+  if (!MODE_TEXT[state.mode]) state.mode = 'loop';
+  updateModeUI();
+  const savedEnabled = LS.get('xz_enabled', null);
+  if (Array.isArray(savedEnabled) && savedEnabled.length) state.enabled = new Set(savedEnabled.filter(id => SOURCES_FALLBACK.some(s => s.id === id)));
+  // 拉取源列表 + 健康检查
+  try {
+    const r = await fetch('/api/sources', { cache: 'no-store' });
+    if (r.ok) { const list = await r.json(); if (Array.isArray(list) && list.length) { state.sources = list; if (!savedEnabled) state.enabled = new Set(list.filter(s => s.default).map(s => s.id)); } }
+    const h = await fetch('/healthz', { cache: 'no-store' });
+    if (!h.ok) throw new Error('bad');
+    $('#serverText').textContent = 'musicdl 服务在线';
+  } catch (e) {
+    $('#serverDot').classList.add('off'); $('#serverText').textContent = '服务连接失败';
+    toast('无法连接后端服务，请检查网络后刷新', 3600);
+  }
+  updateBadges(); renderNav(); renderMain(); updatePlayUI();
+  loadLocalTracks();
+}
+init();
+})();
