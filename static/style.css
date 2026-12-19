@@ -390,6 +390,7 @@ input[type=range]::-moz-range-thumb{width:12px;height:12px;border:0;border-radiu
 .cs-input-row input:focus{border-color:rgba(255,59,78,.55)}
 .cs-save-btn{height:38px;padding:0 16px;border-radius:10px;font-size:13px;flex:none}
 .cs-hint{font-size:12px;color:var(--dim);line-height:1.55}
+.cs-status{font-size:12px;color:#ffb3bc;line-height:1.5;min-height:18px;font-weight:600}
 @media (max-width:560px){
   .cloud-sync{padding:12px}
   .cs-code{font-size:11.5px;padding:7px 9px}
