@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: xianzhu-music
+    runtime: docker
+    plan: free
+    region: singapore
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /healthz
+    autoDeploy: true
+    envVars:
+      - key: SEARCH_SIZE_PER_SOURCE
+        value: "6"
+      - key: PER_SOURCE_TIMEOUT
+        value: "35"
