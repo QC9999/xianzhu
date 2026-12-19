@@ -58,6 +58,8 @@ const state = {
   mode: LS.get('xz_mode', 'loop'),
   current: null,
   tokenCache: new Map(),
+  cloudMap: new Map(),
+  cloudCode: null,
   retried: false,
   lyrics: [],
   lyricIndex: -1,
@@ -345,10 +347,10 @@ function updateResultsUI() {
 function renderLiked() {
   state.viewItems = state.liked.map(t => ({ kind: 'ref', track: t }));
   setContent(
-    '<div class="page-head"><h2>♥ 我的喜欢</h2><div class="desc">' + (state.liked.length ? state.liked.length + ' 首歌曲 · 已自动缓存到本机，下次打开直接播放' : '点亮红心，喜欢的歌会自动缓存到本机，下次打开直接播放') + '</div>' +
+    '<div class="page-head"><h2>♥ 我的喜欢</h2><div class="desc">' + (state.liked.length ? state.liked.length + ' 首歌曲 · 红心歌曲已上传云端，点开直接在线播放' : '点亮红心，喜欢的歌会上传到云端，下次打开直接在线播放') + '</div>' +
     '<div class="page-actions">' + (state.liked.length ? '<button class="red-btn" data-action="play-all-list">▶ 播放全部</button>' : '') + '</div></div>' +
     (state.liked.length
-      ? listHeadHTML() + '<div class="track-list">' + state.viewItems.map((it, i) => rowHTML(it.track, i, 'ref', { downloaded: localExists(it.track) })).join('') + '</div>'
+      ? listHeadHTML() + '<div class="track-list">' + state.viewItems.map((it, i) => rowHTML(it.track, i, 'ref', { downloaded: localExists(it.track) || state.cloudMap.has(tkey(it.track)) })).join('') + '</div>'
       : '<div class="empty-state"><div class="big">♡</div><h3>还没有喜欢的歌曲</h3><p>在搜索或播放时点一下红心，喜欢的歌就会出现在这里。</p><button class="red-btn" data-goto="discover">去发现音乐</button></div>')
   );
 }
@@ -506,8 +508,8 @@ function updateNowPlaying() {
   const meta = cur ? cur.meta : null;
   $('#npTitle').textContent = meta ? meta.song_name : '未在播放';
   $('#npArtist').textContent = meta ? meta.singers : '选一首歌开始';
-  $('#npSrc').textContent = meta ? (cur.kind === 'local' ? '本地' : ((meta.ext || '').toUpperCase() + (meta.source_label ? ' · ' + meta.source_label : ''))) : '';
-  const src = cur ? (cur.kind === 'local' ? (cur.track.cover_data || '') : (cur.track.token ? '/api/cover/' + encodeURIComponent(cur.track.token) : '')) : '';
+  $('#npSrc').textContent = meta ? (cur.kind === 'local' ? '本地' : cur.kind === 'cloud' ? ('云端' + (meta.source_label ? ' · ' + meta.source_label : '')) : ((meta.ext || '').toUpperCase() + (meta.source_label ? ' · ' + meta.source_label : ''))) : '';
+  const src = cur ? (cur.kind === 'local' ? (cur.track.cover_data || '') : cur.kind === 'cloud' ? '' : (cur.track.token ? '/api/cover/' + encodeURIComponent(cur.track.token) : '')) : '';
   [['#npCover', '#npFallback'], ['#lyCover', '.np-fallback']].forEach(pair => {
     const img = $(pair[0]);
     const fb = img && img.parentElement ? img.parentElement.querySelector('.np-fallback') : null;
@@ -550,7 +552,7 @@ function updateMediaSession() {
   const meta = cur.meta;
   try {
     let artwork = [];
-    const src = cur.kind === 'local' ? cur.track.cover_data : (cur.track.token ? '/api/cover/' + cur.track.token : '');
+    const src = cur.kind === 'local' ? cur.track.cover_data : cur.kind === 'cloud' ? '' : (cur.track.token ? '/api/cover/' + cur.track.token : '');
     if (src) artwork = [{ src: new URL(src, location.href).href }];
     navigator.mediaSession.metadata = new MediaMetadata({ title: meta.song_name, artist: meta.singers, album: meta.album || '弦柱', artwork: artwork });
   } catch (e) {}
@@ -580,6 +582,75 @@ function playRemote(track) {
   updatePlayUI(); refreshRowMeta();
   if (state.view === 'liked' || state.view === 'recent' || state.view === 'playlist') renderMain();
 }
+// ---------------------------------------------------------------------------
+// 云端喜欢曲库：点红心时上传整首音频到服务器持久目录；喜欢列表直接在线播放
+// ---------------------------------------------------------------------------
+function cloudCode() {
+  if (state.cloudCode) return state.cloudCode;
+  let c = LS.get('xz_cloud_code', null);
+  if (!c || !/^[A-Za-z0-9_-]{8,64}$/.test(String(c))) {
+    const arr = new Uint8Array(12);
+    if (window.crypto && crypto.getRandomValues) crypto.getRandomValues(arr);
+    else for (let i = 0; i < arr.length; i++) arr[i] = Math.floor(Math.random() * 256);
+    c = 'xz' + Array.from(arr).map(b => b.toString(16).padStart(2, '0')).join('');
+    LS.set('xz_cloud_code', c);
+  }
+  state.cloudCode = String(c);
+  return state.cloudCode;
+}
+function cloudAudioUrl(item) {
+  return '/api/cloud/' + encodeURIComponent(cloudCode()) + '/audio/' + encodeURIComponent(item.id);
+}
+async function loadCloudLibrary() {
+  try {
+    const r = await fetch('/api/cloud/' + encodeURIComponent(cloudCode()) + '/library', { cache: 'no-store' });
+    if (!r.ok) return;
+    const list = await r.json();
+    state.cloudMap = new Map((Array.isArray(list) ? list : []).map(it => [it.key, it]));
+    if (state.view === 'liked') renderMain();
+  } catch (e) {}
+}
+async function uploadLikeToCloud(track) {
+  const key = tkey(track);
+  if (state.cloudMap.has(key)) return;
+  try {
+    let remote = track && track.token ? track : state.tokenCache.get(key);
+    if (!remote || !remote.token) remote = await resolveTrack(track);
+    toast('正在把「' + remote.song_name + '」上传到云端…', 2500);
+    const r = await fetch('/api/cloud/like', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code: cloudCode(), token: remote.token, track: refOf(remote) }) });
+    if (!r.ok) {
+      let msg = '';
+      try { const j = await r.json(); msg = j.message || j.error || ''; } catch (e) {}
+      throw new Error(msg || ('HTTP ' + r.status));
+    }
+    const item = await r.json();
+    state.cloudMap.set(key, item);
+    toast('「' + remote.song_name + '」已上传到云端，下次直接在线播放', 3200);
+    if (state.view === 'liked') renderMain();
+  } catch (e) {
+    toast('已喜欢，但上传云端失败：' + (e.message || e), 3600);
+  }
+}
+async function removeLikeFromCloud(track) {
+  const key = tkey(track);
+  const item = state.cloudMap.get(key);
+  if (!item) return;
+  state.cloudMap.delete(key);
+  try { await fetch('/api/cloud/' + encodeURIComponent(cloudCode()) + '/like/' + encodeURIComponent(item.id), { method: 'DELETE' }); } catch (e) {}
+  if (state.view === 'liked') renderMain();
+}
+function playCloud(item) {
+  state.retried = false;
+  state.current = { kind: 'cloud', meta: refOf(item), track: item };
+  state.lyricFor = null; state.lyrics = []; state.lyricIndex = -1;
+  audio.src = cloudAudioUrl(item);
+  audio.load();
+  addRecent(refOf(item));
+  if (item.lyric) applyLocalLyrics({ id: item.id, lyric: item.lyric }); else loadLyrics(null);
+  audio.play().catch(err => { if (err && err.name !== 'AbortError') toast('播放失败：' + (err.message || err)); });
+  updatePlayUI(); refreshRowMeta();
+  if (state.view === 'liked' || state.view === 'recent' || state.view === 'playlist') renderMain();
+}
 function applyLocalLyrics(item) {
   const scroll = $('#lyricsScroll');
   const text = item && item.lyric;
@@ -603,8 +674,11 @@ function playLocal(item) {
   if (state.view === 'local') renderMain();
 }
 async function playRef(ref) {
-  // 如果这首歌已经缓存到本机（例如"喜欢"时自动缓存），直接本地播放，不再向后端找源
+  // 已点红心并上传到云端的歌：直接播放云端文件，不再向后端找源
   const refKey = tkey(ref);
+  const cloudItem = state.cloudMap.get(refKey);
+  if (cloudItem) { playCloud(cloudItem); return; }
+  // 旧版本缓存到本机 IndexedDB 的歌曲仍可离线播放
   if (!state.localTracks.length && !state.db) { try { await loadLocalTracks(); } catch (e) {} }
   const cachedLocal = state.localTracks.find(x => tkey(x.meta) === refKey);
   if (cachedLocal) { playLocal(cachedLocal); return; }
@@ -627,6 +701,7 @@ function playQueueItem(i) {
   state.index = i;
   const q = state.queue[i];
   if (q.kind === 'remote') playRemote(q.track);
+  else if (q.kind === 'cloud') playCloud(q.track);
   else if (q.kind === 'local') playLocal(q.track);
   else playRef(q.track).then(() => { if (state.current && state.current.kind === 'remote' && state.current.track && state.current.track.token) state.queue[i] = { kind: 'remote', track: state.current.track }; });
   renderQueue();
@@ -828,10 +903,11 @@ function toggleLike(track) {
   if (isLiked(track)) { state.liked = state.liked.filter(x => tkey(x) !== key); toast('已取消喜欢'); }
   else {
     state.liked.unshift(refOf(track));
-    toast('已添加到「我的喜欢」，正在缓存到本机…');
-    // 喜欢即缓存整首音频到本机 IndexedDB：以后打开 App 直接本地播放，无需重新找源
-    cacheLikedTrack(track);
+    toast('已添加到「我的喜欢」，正在上传到云端…');
+    // 点红心 = 上传整首音频到云端持久目录；以后打开 App 直接在线播放，无需重新找源
+    uploadLikeToCloud(track);
   }
+  if (isLiked(track) === false) removeLikeFromCloud(track);
   persistState(); updateBadges(); updateNowPlaying();
   if (state.view === 'liked') { renderMain(); }
   else $$('#content .track-row').forEach(row => {
@@ -1300,6 +1376,7 @@ async function init() {
     toast('无法连接后端服务，请检查网络后刷新', 3600);
   }
   updateBadges(); renderNav(); renderMain(); updatePlayUI();
+  cloudCode(); loadCloudLibrary();
   loadLocalTracks();
 }
 init();
