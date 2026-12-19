@@ -25,7 +25,7 @@ from musicdl import musicdl
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(HERE, 'static')
 
-APP_VERSION = '1.0.8'
+APP_VERSION = '1.0.10'
 
 # ---------------------------------------------------------------------------
 # 配置
@@ -52,7 +52,7 @@ ROOT_PLATFORM_LABELS = {
 SEARCH_SIZE_PER_SOURCE = int(os.environ.get('SEARCH_SIZE_PER_SOURCE', '8'))
 PER_SOURCE_TIMEOUT = float(os.environ.get('PER_SOURCE_TIMEOUT', '26'))
 # 酷狗虚拟源从聚合库逐条校验 8 个结果较慢，单独放宽它的等待时间（其它源仍是 26s）
-KUGOU_SOURCE_TIMEOUT = float(os.environ.get('KUGOU_SOURCE_TIMEOUT', '55'))
+KUGOU_SOURCE_TIMEOUT = float(os.environ.get('KUGOU_SOURCE_TIMEOUT', '70'))
 RESULT_EXT_TO_MIME = {
     'mp3': 'audio/mpeg', 'flac': 'audio/flac', 'wav': 'audio/wav',
     'm4a': 'audio/mp4', 'aac': 'audio/aac', 'ape': 'audio/x-ape', 'ogg': 'audio/ogg',
@@ -69,6 +69,7 @@ class ClientManager:
     def __init__(self):
         self._lock = threading.Lock()
         self._mc = None
+        self._kugou_mc = None
 
     def _build(self):
         cfg = {}
@@ -82,7 +83,17 @@ class ClientManager:
                                    init_music_clients_cfg=cfg)
 
     def client(self, source):
-        real = SUPPORTED_SOURCES.get(source, {}).get('via', source)
+        spec = SUPPORTED_SOURCES.get(source, {})
+        if spec.get('root') == 'kugou':
+            # 酷狗专属源只向聚合站请求酷狗平台，避免同时请求 4 个平台触发 jbsou 的 429 限流
+            with self._lock:
+                if self._kugou_mc is None:
+                    cfg = {'JBSouMusicClient': {'search_size_per_source': SEARCH_SIZE_PER_SOURCE,
+                                               'disable_print': True, 'allowed_music_sources': ['kugou']}}
+                    self._kugou_mc = musicdl.MusicClient(music_sources=['JBSouMusicClient'],
+                                                         init_music_clients_cfg=cfg).music_clients['JBSouMusicClient']
+            return self._kugou_mc
+        real = spec.get('via', source)
         with self._lock:
             if self._mc is None:
                 self._mc = self._build()
@@ -203,6 +214,13 @@ def search_stream(keyword, sources):
 
     def run_source(source):
         try:
+            is_kugou = SUPPORTED_SOURCES.get(source, {}).get('root') == 'kugou'
+            deadline = time.time() + (KUGOU_SOURCE_TIMEOUT if is_kugou else PER_SOURCE_TIMEOUT)
+            if is_kugou:
+                # 酷狗专属：串行节流 + 429 重试的自定义聚合解析
+                count = _kugou_aggregate_search(keyword, deadline, emit)
+                emit('source_done', {'source': source, 'count': count, 'timed_out': time.time() > deadline})
+                return
             client = MANAGER.client(source)
             progress = _NullProgress()
             try:
@@ -217,8 +235,6 @@ def search_stream(keyword, sources):
                 t.start()
                 threads.append(t)
 
-            is_kugou = SUPPORTED_SOURCES.get(source, {}).get('root') == 'kugou'
-            deadline = time.time() + (KUGOU_SOURCE_TIMEOUT if is_kugou else PER_SOURCE_TIMEOUT)
             cursors = [0] * len(buckets)
             count = 0
             while True:
@@ -299,6 +315,133 @@ def _drain(buckets, cursors, source, seen, lock, emit):
             except Exception:
                 continue
     return emitted
+
+
+def _kugou_aggregate_search(keyword, deadline, emit):
+    """酷狗专属源：按节奏逐条向 jbsou 解析酷狗音频，避免并发突发触发 429 限流。
+
+    musicdl 自带 JBSouMusicClient 会同时搜索 4 个上游平台并快速逐条 HEAD/test，
+    改成 8 条后很快被 jbsou 限流（返回 429 请求过于频繁），导致酷狗结果变成 0。
+    这里只请求 kugou 平台，串行+小间隔解析，每条结果拿到直链/歌词后立刻通过 SSE 推出。
+    """
+    import re as _re
+    import urllib.parse as _up
+    import requests as _rq
+    from musicdl.modules.utils.data import SongInfo as _SongInfo
+    home = 'https://www.jbsou.cn/'
+    ua = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36'
+    sess = _rq.Session()
+    sess.headers.update({'User-Agent': ua})
+    try:
+        r = sess.get(home, timeout=12, verify=False)
+        mm = _re.search(r'document\.cookie="mk_visit=([^;"]+)', r.text)
+        if mm:
+            sess.cookies.set('mk_visit', mm.group(1), domain='www.jbsou.cn', path='/')
+        sess.get(home, timeout=12, verify=False)
+    except Exception:
+        return 0
+    headers = {'Origin': home.rstrip('/'), 'X-Requested-With': 'XMLHttpRequest', 'Referer': home,
+               'Accept': 'application/json, text/javascript, */*; q=0.01'}
+    limit = SEARCH_SIZE_PER_SOURCE
+    picks, seen_ids = [], set()
+    # 搜索页每页 10 条，按需要翻页（最多 3 页）
+    for page in range(1, 4):
+        if len(picks) >= limit or time.time() > deadline:
+            break
+        try:
+            rr = sess.post(home, data={'input': keyword, 'filter': 'name', 'type': 'kugou', 'page': str(page)},
+                           headers=headers, timeout=20, verify=False)
+            if rr.status_code == 429:
+                time.sleep(1.2); continue
+            data = (rr.json() or {}).get('data') or []
+        except Exception:
+            break
+        if not data:
+            break
+        for x in data:
+            sid = str(x.get('songid') or '')
+            if not sid or not x.get('url') or sid in seen_ids:
+                continue
+            seen_ids.add(sid); picks.append(x)
+            if len(picks) >= limit:
+                break
+        if len(data) < 10:
+            break
+        time.sleep(0.4)
+
+    count = 0
+    for x in picks:
+        if time.time() > deadline:
+            break
+        sid = str(x.get('songid'))
+        audio_url = None
+        url_full = _up.urljoin(home, x.get('url', ''))
+        for attempt in range(3):
+            try:
+                rr = sess.get(url_full, headers={'X-Requested-With': 'XMLHttpRequest', 'Referer': home},
+                              timeout=15, verify=False, allow_redirects=False)
+                if rr.status_code in (301, 302, 303, 307, 308) and rr.headers.get('Location'):
+                    audio_url = rr.headers['Location']; break
+                if rr.status_code == 429:
+                    time.sleep(1.5 + attempt * 1.5); continue
+                try:
+                    jj = rr.json()
+                    u = jj.get('url') or (jj.get('data') or {}).get('url') if isinstance(jj.get('data'), dict) else jj.get('url')
+                    if isinstance(u, str) and u.startswith('http'):
+                        audio_url = u; break
+                except Exception:
+                    pass
+            except Exception:
+                pass
+            time.sleep(0.6)
+        if not audio_url:
+            continue
+        # 嗅探真实格式（flac / mp3），不下载整首
+        ext = 'mp3'
+        try:
+            pr = sess.get(audio_url, headers={'User-Agent': ua, 'Referer': 'https://www.kugou.com/', 'Range': 'bytes=0-1023'},
+                          timeout=10, verify=False, stream=True)
+            head_bytes = next(pr.iter_content(1024), b'')
+            pr.close()
+            if head_bytes[:4] == b'fLaC':
+                ext = 'flac'
+            elif not head_bytes:
+                continue
+        except Exception:
+            continue
+        lyric, duration_s, duration = '', None, ''
+        try:
+            lr = sess.get(_up.urljoin(home, x.get('lrc', '')), headers={'X-Requested-With': 'XMLHttpRequest', 'Referer': home},
+                          timeout=12, verify=False)
+            if lr.status_code == 200 and lr.text:
+                lyric = lr.text.split('</script>', 1)[-1].strip()
+                times = []
+                for mm in _re.finditer(r'\[(\d{1,2}):(\d{1,2})(?:[.:](\d{1,3}))?\]', lyric):
+                    frac = int(mm.group(3) or 0)
+                    if mm.group(3) and len(mm.group(3)) == 2: frac *= 10
+                    elif mm.group(3) and len(mm.group(3)) == 1: frac *= 100
+                    times.append(int(mm.group(1)) * 60 + int(mm.group(2)) + frac / 1000.0)
+                if times:
+                    duration_s = int(max(times)); duration = '%02d:%02d' % (duration_s // 60, duration_s % 60)
+        except Exception:
+            pass
+        cover_url = _up.urljoin(home, x.get('cover', '') or '') if x.get('cover') else ''
+        try:
+            si = _SongInfo(source='KugouMusicClient', root_source='kugou',
+                           song_name=str(x.get('name') or '未知曲目').strip(),
+                           singers=str(x.get('artist') or '未知艺人').replace('/', ', ').strip(),
+                           album=str(x.get('album') or '').strip(), ext=ext, file_size_bytes=None, file_size='',
+                           identifier=sid, duration_s=duration_s, duration=duration, lyric=lyric or None,
+                           cover_url=cover_url, download_url=audio_url, download_url_status={},
+                           default_download_headers={'User-Agent': ua, 'Referer': 'https://www.kugou.com/'},
+                           default_download_cookies={})
+            token = REGISTRY.add(si, 'KugouMusicClient')
+            emit('result', _track_payload(si, token))
+            count += 1
+        except Exception:
+            continue
+        time.sleep(0.25)
+    return count
 
 
 # ---------------------------------------------------------------------------
