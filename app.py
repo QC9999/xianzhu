@@ -25,20 +25,26 @@ from musicdl import musicdl
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(HERE, 'static')
 
-APP_VERSION = '1.0.0'
+APP_VERSION = '1.0.1'
 
 # ---------------------------------------------------------------------------
 # 配置
 # ---------------------------------------------------------------------------
 SUPPORTED_SOURCES = {
-    'MiguMusicClient':    {'label': '咪咕音乐', 'short': 'Migu',    'default': True},
-    'NeteaseMusicClient': {'label': '网易云音乐', 'short': 'Netease', 'default': False},
-    'QQMusicClient':      {'label': 'QQ音乐',   'short': 'QQ',      'default': False},
-    'KuwoMusicClient':    {'label': '酷我音乐', 'short': 'Kuwo',    'default': False},
+    'KuwoMusicClient':     {'label': '酷我音乐', 'short': 'Kuwo',     'default': True},
+    'QianqianMusicClient': {'label': '千千音乐', 'short': 'Qianqian', 'default': True},
+    'BodianMusicClient':   {'label': '波点音乐', 'short': 'Bodian',   'default': True},
+    'BilibiliMusicClient': {'label': 'B站音频', 'short': 'Bilibili',  'default': False},
+    'MituMusicClient':     {'label': '米兔音乐', 'short': 'Mitu',     'default': False},
+    'JBSouMusicClient':    {'label': '煎饼搜',   'short': 'JBSou',    'default': False},
+    'MiguMusicClient':     {'label': '咪咕音乐', 'short': 'Migu',     'default': False},
+    'NeteaseMusicClient':  {'label': '网易云音乐', 'short': 'Netease', 'default': False},
+    'QQMusicClient':       {'label': 'QQ音乐',   'short': 'QQ',       'default': False},
 }
-SOURCE_ORDER = ['MiguMusicClient', 'NeteaseMusicClient', 'QQMusicClient', 'KuwoMusicClient']
+SOURCE_ORDER = ['KuwoMusicClient', 'QianqianMusicClient', 'BodianMusicClient', 'BilibiliMusicClient',
+                'MituMusicClient', 'JBSouMusicClient', 'MiguMusicClient', 'NeteaseMusicClient', 'QQMusicClient']
 
-SEARCH_SIZE_PER_SOURCE = int(os.environ.get('SEARCH_SIZE_PER_SOURCE', '6'))
+SEARCH_SIZE_PER_SOURCE = int(os.environ.get('SEARCH_SIZE_PER_SOURCE', '4'))
 PER_SOURCE_TIMEOUT = float(os.environ.get('PER_SOURCE_TIMEOUT', '35'))
 RESULT_EXT_TO_MIME = {
     'mp3': 'audio/mpeg', 'flac': 'audio/flac', 'wav': 'audio/wav',
@@ -223,7 +229,12 @@ def search_stream(keyword, sources):
 
     total = 0
     while True:
-        msg = out.get()
+        try:
+            msg = out.get(timeout=3.0)
+        except queue.Empty:
+            # SSE 心跳注释：防止免费主机的反向代理因 30 秒无数据而掐断长连接
+            yield ': ping\n\n'
+            continue
         if msg is None:
             break
         if msg.startswith('event: result'):
