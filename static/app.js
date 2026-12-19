@@ -11,11 +11,22 @@ const SOURCES_FALLBACK = [
   { id: 'KugouMusicClient', label: '酷狗音乐', short: 'Kugou', default: true },
   { id: 'NeteaseMusicClient', label: '网易云音乐', short: 'Netease', default: true },
   { id: 'QQMusicClient', label: 'QQ音乐', short: 'QQ', default: true },
-  { id: 'KuwoMusicClient', label: '酷我音乐', short: 'Kuwo', default: true },
-  { id: 'MituMusicClient', label: '米兔音乐', short: 'Mitu', default: true },
+  { id: 'KuwoMusicClient', label: '酷我音乐', short: 'Kuwo', default: false },
+  { id: 'MituMusicClient', label: '米兔音乐', short: 'Mitu', default: false },
   { id: 'JBSouMusicClient', label: '综合曲库', short: 'JBSou', default: false },
   { id: 'BodianMusicClient', label: '波点音乐', short: 'Bodian', default: false }
 ];
+const SOURCE_PRIORITY = { kugou: 0, netease: 1, qq: 2 };
+function sourcePriority(t) {
+  let p = (t.root_source || '').toLowerCase();
+  if (!p) {
+    const s = (t.source || '').toLowerCase();
+    if (s.indexOf('kugou') >= 0) p = 'kugou';
+    else if (s.indexOf('netease') >= 0) p = 'netease';
+    else if (s.indexOf('qq') >= 0) p = 'qq';
+  }
+  return (p in SOURCE_PRIORITY) ? SOURCE_PRIORITY[p] : 3;
+}
 const HOT = ['周杰伦 晴天', '林俊杰 江南', '邓紫棋 泡沫', '陈奕迅 十年', '稻香', '光年之外', '孤勇者', '起风了', '郭顶 水星记', '五月天 倔强'];
 const MODE_TEXT = { loop: '列表循环', one: '单曲循环', shuffle: '随机播放' };
 const MODE_ICON = { loop: '↻', one: '↻¹', shuffle: '⇄' };
@@ -278,7 +289,7 @@ function renderDiscover() {
         '<button class="hero-chip" data-q="陈奕迅 十年">🎧 陈奕迅 十年</button>' +
       '</div>' +
     '</section>' +
-    '<div class="source-panel"><span class="sp-label">音乐源（可多选）</span>' + sourceChipsHTML() + '</div>' +
+    '<div class="source-panel"><span class="sp-label">音乐源（优先：酷狗 / 网易云 / QQ，可多选）</span>' + sourceChipsHTML() + '</div>' +
     '<div class="section-head"><h3>大家都在搜</h3><span class="sub">点击直接搜索</span></div>' +
     '<div class="hot-grid">' + HOT.map((h, i) => '<button class="hot-tag" data-q="' + esc(h) + '"><span>' + (i + 1) + '</span>' + esc(h) + '</button>').join('') + '</div>' +
     (hist.length ? '<div class="section-head"><h3>搜索历史</h3><span class="sub"><button class="link-btn" data-action="clear-history">清空</button></span></div><div class="hot-grid">' + hist.map(h => '<button class="hot-tag" data-q="' + esc(h) + '">' + esc(h) + '</button>').join('') + '</div>' : '') +
@@ -422,7 +433,12 @@ function doSearch(q) {
     if (!mine()) return;
     let t; try { t = JSON.parse(ev.data); } catch (e) { return; }
     normalizeTrack(t);
-    if (!state.results.some(x => x.token === t.token)) { state.results.push(t); state.tokenCache.set(tkey(t), t); }
+    if (!state.results.some(x => x.token === t.token)) {
+      const pr = sourcePriority(t);
+      let pos = state.results.findIndex(x => sourcePriority(x) > pr);
+      if (pos < 0) state.results.push(t); else state.results.splice(pos, 0, t);
+      state.tokenCache.set(tkey(t), t);
+    }
     updateResultsUI();
   });
   es.addEventListener('source_start', ev => {
@@ -989,7 +1005,7 @@ function bindEvents() {
 function toggleSource(id) {
   if (state.enabled.has(id)) { if (state.enabled.size <= 1) { toast('至少保留一个音乐源'); return; } state.enabled.delete(id); }
   else state.enabled.add(id);
-  LS.set('xz_enabled', Array.from(state.enabled));
+  LS.set('xz_enabled_v3', Array.from(state.enabled));
   // 只更新界面上的 chips active 状态（不打断当前搜索）
   $$('.src-chip').forEach(el => el.classList.toggle('on', state.enabled.has(el.dataset.source)));
 }
@@ -1061,7 +1077,8 @@ async function init() {
   paintRange($('#volume')); paintRange($('#seek')); paintRange($('#lySeek'));
   if (!MODE_TEXT[state.mode]) state.mode = 'loop';
   updateModeUI();
-  const savedEnabled = LS.get('xz_enabled', null);
+  // v3：默认只开启优先源（酷狗 / 网易云 / QQ），旧版保存的源选择不再沿用
+  const savedEnabled = LS.get('xz_enabled_v3', null);
   if (Array.isArray(savedEnabled) && savedEnabled.length) state.enabled = new Set(savedEnabled.filter(id => SOURCES_FALLBACK.some(s => s.id === id)));
   // 拉取源列表 + 健康检查
   try {
