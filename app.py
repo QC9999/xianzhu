@@ -16,6 +16,7 @@ import time
 import uuid
 import json
 import hashlib
+import secrets
 import queue
 import threading
 import requests
@@ -26,7 +27,7 @@ from musicdl import musicdl
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(HERE, 'static')
 
-APP_VERSION = '1.3.1'
+APP_VERSION = '1.3.2'
 
 # ---------------------------------------------------------------------------
 # 配置
@@ -1080,6 +1081,124 @@ def api_cloud_health():
                         'total_gb': round(st.f_blocks * st.f_frsize / 1073741824, 1) if st else None})
     except Exception as err:
         return jsonify({'ok': False, 'root': root, 'error': str(err)[:160]}), 500
+
+
+# ---------------------------------------------------------------------------
+# 应用更新服务（Android / Windows）
+#   - GET  /api/app/version?platform=android  客户端启动时检查新版本
+#   - GET  /api/app/download/<platform>       下载最新安装包（支持 Range）
+#   - POST /api/app/publish                   发布新版本（需 X-Publish-Key，密钥只在本地）
+#   发布文件存到持久目录 /mnt/workspace/xianzhu_releases
+# ---------------------------------------------------------------------------
+_APP_PUBLISH_KEY_HASH = 'bf442d80e70e036a875debce5063ebf06ce7a7bdd54bc0ff2806997e3ca433e2'
+
+
+def _app_release_root():
+    env = os.environ.get('XZ_RELEASE_DIR')
+    if env:
+        return env
+    return os.path.join(BASE_DIR, 'build', 'releases') if os.name == 'nt' else '/mnt/workspace/xianzhu_releases'
+
+
+def _app_manifest_path():
+    root = _app_release_root()
+    os.makedirs(root, exist_ok=True)
+    return os.path.join(root, 'manifest.json')
+
+
+def _app_read_manifest():
+    try:
+        with open(_app_manifest_path(), 'r', encoding='utf-8') as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _app_write_manifest(data):
+    p = _app_manifest_path()
+    tmp = p + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, p)
+
+
+@app.route('/api/app/version')
+def api_app_version():
+    platform = (request.args.get('platform') or 'android').strip().lower()
+    if platform not in ('android', 'windows'):
+        return jsonify({'error': 'bad_platform'}), 400
+    m = _app_read_manifest().get(platform)
+    if not m:
+        return jsonify({'platform': platform, 'available': False}), 404
+    base = request.host_url.rstrip('/')
+    out = dict(m)
+    out['platform'] = platform
+    out['available'] = True
+    out['url'] = base + '/api/app/download/' + platform
+    resp = jsonify(out)
+    resp.headers['Cache-Control'] = 'no-store'
+    resp.headers['Access-Control-Allow-Origin'] = '*'
+    return resp
+
+
+@app.route('/api/app/download/<platform>')
+def api_app_download(platform):
+    if platform not in ('android', 'windows'):
+        return jsonify({'error': 'bad_platform'}), 404
+    m = _app_read_manifest().get(platform)
+    if not m or not m.get('file'):
+        return jsonify({'error': 'no_release'}), 404
+    filename = os.path.basename(str(m['file']))
+    root = _app_release_root()
+    if not os.path.exists(os.path.join(root, filename)):
+        return jsonify({'error': 'file_missing'}), 404
+    mime = 'application/vnd.android.package-archive' if platform == 'android' else 'application/zip'
+    return send_from_directory(root, filename, as_attachment=True, download_name=filename, mimetype=mime, max_age=0)
+
+
+@app.route('/api/app/publish', methods=['POST'])
+def api_app_publish():
+    given = request.headers.get('X-Publish-Key', '')
+    if not given or not secrets.compare_digest(hashlib.sha256(given.encode('utf-8')).hexdigest(), _APP_PUBLISH_KEY_HASH):
+        return jsonify({'error': 'forbidden'}), 403
+    platform = (request.form.get('platform') or '').strip().lower()
+    if platform not in ('android', 'windows'):
+        return jsonify({'error': 'bad_platform'}), 400
+    f = request.files.get('file')
+    if not f:
+        return jsonify({'error': 'no_file'}), 400
+    version_name = (request.form.get('versionName') or '').strip()
+    try:
+        version_code = int(request.form.get('versionCode') or '0')
+    except Exception:
+        version_code = 0
+    if not version_name or version_code <= 0:
+        return jsonify({'error': 'bad_version'}), 400
+    ext = '.apk' if platform == 'android' else '.zip'
+    safe_ver = re.sub(r'[^0-9A-Za-z._-]', '_', version_name)
+    filename = 'Xianzhu-%s-%s%s' % (platform, safe_ver, ext)
+    root = _app_release_root()
+    os.makedirs(root, exist_ok=True)
+    tmp = os.path.join(root, filename + '.part')
+    f.save(tmp)
+    final = os.path.join(root, filename)
+    os.replace(tmp, final)
+    h = hashlib.sha256()
+    with open(final, 'rb') as fp:
+        for chunk in iter(lambda: fp.read(1024 * 1024), b''):
+            h.update(chunk)
+    entry = {'versionCode': version_code, 'versionName': version_name, 'file': filename,
+             'size': os.path.getsize(final), 'sha256': h.hexdigest(), 'notes': request.form.get('notes') or '',
+             'publishedAt': int(time.time() * 1000)}
+    with _CLOUD_LOCK:
+        m = _app_read_manifest(); m[platform] = entry; _app_write_manifest(m)
+    # 清理同平台的旧安装包，避免云端越积越多
+    for old in os.listdir(root):
+        if old.startswith('Xianzhu-%s-' % platform) and old.endswith(ext) and old != filename:
+            try: os.remove(os.path.join(root, old))
+            except Exception: pass
+    return jsonify({'ok': True, **entry})
 
 
 if __name__ == '__main__':
