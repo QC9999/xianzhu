@@ -486,6 +486,18 @@ def healthz():
     return jsonify({'ok': True, 'app': 'xianzhu', 'version': APP_VERSION, 'sources': SOURCE_ORDER})
 
 
+@app.route('/api/diag/kugou')
+def api_diag_kugou():
+    """临时诊断：测试各酷狗解析候选接口（部署验证后可删除）。"""
+    if request.args.get('dkey') != 'xz-diag-9371':
+        return jsonify({'error': 'forbidden'}), 403
+    h = (request.args.get('hash') or 'B3A52A7A958BF0AED0EBFBA2E9A818B7').strip()
+    if not re.match(r'^[0-9A-Fa-f]{32}$', h):
+        return jsonify({'error': 'bad hash'}), 400
+    import kugou_diag
+    return jsonify(kugou_diag.probe(h, request.args.get('kw') or '周杰伦 晴天'))
+
+
 @app.route('/api/sources')
 def api_sources():
     return jsonify([
