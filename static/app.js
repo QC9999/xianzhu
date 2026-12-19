@@ -1142,8 +1142,20 @@ function syncLyrics(force) {
   lines.forEach((el, i) => { el.classList.toggle('cur', i === idx); el.classList.toggle('near', Math.abs(i - idx) === 1); });
   if (idx >= 0 && lines[idx]) {
     const sc = $('#lyricsScroll');
-    const top = lines[idx].offsetTop - sc.clientHeight / 2 + lines[idx].clientHeight / 2;
-    try { sc.scrollTo({ top: Math.max(0, top), behavior: 'smooth' }); } catch (e) { sc.scrollTop = Math.max(0, top); }
+    const line = lines[idx];
+    // 用相对滚动容器的可视位置计算目标，不能用 offsetTop：
+    // .ly-line 的 offsetParent 是 .lyrics-layout，不是 #lyricsScroll，
+    // 直接用 offsetTop 会把“面板顶部/左侧信息区”的高度也算进去，导致歌词滚到错误的位置。
+    const scRect = sc.getBoundingClientRect();
+    const lineRect = line.getBoundingClientRect();
+    const top = sc.scrollTop + (lineRect.top - scRect.top) - (sc.clientHeight - lineRect.height) / 2;
+    const target = Math.max(0, Math.min(top, sc.scrollHeight - sc.clientHeight));
+    if (force) {
+      // 初次打开/歌词刚加载时立即定位到当前播放行，不播放滚动动画
+      sc.scrollTop = target;
+    } else {
+      try { sc.scrollTo({ top: target, behavior: 'smooth' }); } catch (e) { sc.scrollTop = target; }
+    }
   }
 }
 
