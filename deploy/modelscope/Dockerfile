@@ -11,8 +11,9 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir --prefer-binary -i https://mirrors.huaweicloud.com/repository/pypi/simple -r requirements.txt
 
 COPY app.py .
+COPY kugou_diag.py .
 COPY static ./static
 
 # ModelScope Docker 创空间要求固定监听 0.0.0.0:7860
 EXPOSE 7860
-CMD ["sh", "-c", "exec gunicorn --bind 0.0.0.0:7860 --workers 1 --threads 16 --timeout 120 --keep-alive 75 --access-logfile - app:app"]
+CMD ["sh", "-c", "exec gunicorn --bind 0.0.0.0:7860 --workers 1 --threads 24 --timeout 600 --keep-alive 75 --access-logfile - app:app"]
