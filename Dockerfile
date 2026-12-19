@@ -14,4 +14,4 @@ COPY static ./static
 
 ENV PORT=10000
 EXPOSE 10000
-CMD ["sh", "-c", "exec gunicorn --bind 0.0.0.0:${PORT:-10000} --workers 1 --threads 16 --timeout 120 --keep-alive 75 --access-logfile - app:app"]
+CMD ["sh", "-c", "exec gunicorn --bind 0.0.0.0:${PORT:-10000} --workers 1 --threads 24 --timeout 600 --keep-alive 75 --access-logfile - app:app"]
