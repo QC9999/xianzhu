@@ -8,11 +8,11 @@ const audio = $('#audio');
 const content = $('#content');
 
 const SOURCES_FALLBACK = [
-  { id: 'KugouMusicClient', label: '酷狗音乐', short: 'Kugou', default: true },
   { id: 'NeteaseMusicClient', label: '网易云音乐', short: 'Netease', default: true },
   { id: 'QQMusicClient', label: 'QQ音乐', short: 'QQ', default: true },
-  { id: 'KuwoMusicClient', label: '酷我音乐', short: 'Kuwo', default: false },
-  { id: 'MituMusicClient', label: '米兔音乐', short: 'Mitu', default: false },
+  { id: 'MituMusicClient', label: '米兔音乐', short: 'Mitu', default: true },
+  { id: 'KuwoMusicClient', label: '酷我音乐', short: 'Kuwo', default: true },
+  { id: 'KugouMusicClient', label: '酷狗音乐（实验）', short: 'Kugou', default: false },
   { id: 'JBSouMusicClient', label: '综合曲库', short: 'JBSou', default: false },
   { id: 'BodianMusicClient', label: '波点音乐', short: 'Bodian', default: false }
 ];
@@ -289,7 +289,7 @@ function renderDiscover() {
         '<button class="hero-chip" data-q="陈奕迅 十年">🎧 陈奕迅 十年</button>' +
       '</div>' +
     '</section>' +
-    '<div class="source-panel"><span class="sp-label">音乐源（优先：酷狗 / 网易云 / QQ，可多选）</span>' + sourceChipsHTML() + '</div>' +
+    '<div class="source-panel"><span class="sp-label">音乐源（推荐：网易云 / QQ / 米兔 / 酷我；酷狗为实验源）</span>' + sourceChipsHTML() + '</div>' +
     '<div class="section-head"><h3>大家都在搜</h3><span class="sub">点击直接搜索</span></div>' +
     '<div class="hot-grid">' + HOT.map((h, i) => '<button class="hot-tag" data-q="' + esc(h) + '"><span>' + (i + 1) + '</span>' + esc(h) + '</button>').join('') + '</div>' +
     (hist.length ? '<div class="section-head"><h3>搜索历史</h3><span class="sub"><button class="link-btn" data-action="clear-history">清空</button></span></div><div class="hot-grid">' + hist.map(h => '<button class="hot-tag" data-q="' + esc(h) + '">' + esc(h) + '</button>').join('') + '</div>' : '') +
@@ -1005,7 +1005,7 @@ function bindEvents() {
 function toggleSource(id) {
   if (state.enabled.has(id)) { if (state.enabled.size <= 1) { toast('至少保留一个音乐源'); return; } state.enabled.delete(id); }
   else state.enabled.add(id);
-  LS.set('xz_enabled_v3', Array.from(state.enabled));
+  LS.set('xz_enabled_v4', Array.from(state.enabled));
   // 只更新界面上的 chips active 状态（不打断当前搜索）
   $$('.src-chip').forEach(el => el.classList.toggle('on', state.enabled.has(el.dataset.source)));
 }
@@ -1077,8 +1077,8 @@ async function init() {
   paintRange($('#volume')); paintRange($('#seek')); paintRange($('#lySeek'));
   if (!MODE_TEXT[state.mode]) state.mode = 'loop';
   updateModeUI();
-  // v3：默认只开启优先源（酷狗 / 网易云 / QQ），旧版保存的源选择不再沿用
-  const savedEnabled = LS.get('xz_enabled_v3', null);
+  // v4：默认开启 网易云 / QQ / 米兔 / 酷我；酷狗仅作可选实验源；旧版选择不再沿用
+  const savedEnabled = LS.get('xz_enabled_v4', null);
   if (Array.isArray(savedEnabled) && savedEnabled.length) state.enabled = new Set(savedEnabled.filter(id => SOURCES_FALLBACK.some(s => s.id === id)));
   // 拉取源列表 + 健康检查
   try {
