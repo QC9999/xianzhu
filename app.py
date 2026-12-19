@@ -26,7 +26,7 @@ from musicdl import musicdl
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(HERE, 'static')
 
-APP_VERSION = '1.3.0'
+APP_VERSION = '1.3.1'
 
 # ---------------------------------------------------------------------------
 # 配置
