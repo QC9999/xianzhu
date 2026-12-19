@@ -15,6 +15,7 @@ import re
 import time
 import uuid
 import json
+import hashlib
 import queue
 import threading
 import requests
@@ -25,7 +26,7 @@ from musicdl import musicdl
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(HERE, 'static')
 
-APP_VERSION = '1.2.2'
+APP_VERSION = '1.3.0'
 
 # ---------------------------------------------------------------------------
 # 配置
@@ -869,6 +870,216 @@ def _kugou_fetch_lyric(entry):
             except Exception:
                 time.sleep(0.6)
         return ''
+
+
+# ---------------------------------------------------------------------------
+# 云端喜欢曲库（v1.3.0）
+#   - 点红心时把整首音频上传到持久目录（魔搭 /mnt/workspace，本地开发用 build/library）
+#   - 喜欢列表在线播放直接走 /api/cloud/<code>/audio/<id>，不再找源
+#   - 未点红心的歌每次播放仍走 /api/resolve 搜索音乐源
+# ---------------------------------------------------------------------------
+_CLOUD_LOCK = threading.Lock()
+_CLOUD_EXTS = {'mp3', 'flac', 'm4a', 'aac', 'ogg', 'wav', 'opus'}
+_CLOUD_MIME = {'mp3': 'audio/mpeg', 'flac': 'audio/flac', 'm4a': 'audio/mp4', 'aac': 'audio/aac',
+               'ogg': 'audio/ogg', 'wav': 'audio/wav', 'opus': 'audio/ogg'}
+
+
+def _cloud_code_ok(code):
+    return isinstance(code, str) and re.match(r'^[A-Za-z0-9_-]{8,64}$', code) is not None
+
+
+def _cloud_root():
+    env = os.environ.get('XZ_LIBRARY_DIR')
+    if env:
+        return env
+    return os.path.join(BASE_DIR, 'build', 'library') if os.name == 'nt' else '/mnt/workspace/xianzhu_library'
+
+
+def _cloud_dir(code):
+    d = os.path.join(_cloud_root(), code)
+    os.makedirs(os.path.join(d, 'files'), exist_ok=True)
+    return d
+
+
+def _cloud_read_index(d):
+    try:
+        with open(os.path.join(d, 'index.json'), 'r', encoding='utf-8') as f:
+            data = json.load(f)
+            return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def _cloud_write_index(d, items):
+    tmp = os.path.join(d, 'index.json.tmp')
+    with open(tmp, 'w', encoding='utf-8') as f:
+        json.dump(items, f, ensure_ascii=False)
+    os.replace(tmp, os.path.join(d, 'index.json'))
+
+
+@app.route('/api/cloud/<code>/library')
+def api_cloud_library(code):
+    if not _cloud_code_ok(code):
+        return jsonify({'error': 'bad_code'}), 400
+    try:
+        items = _cloud_read_index(_cloud_dir(code))
+    except Exception:
+        items = []
+    items.sort(key=lambda x: x.get('saved_at', 0), reverse=True)
+    return jsonify(items)
+
+
+@app.route('/api/cloud/like', methods=['POST'])
+def api_cloud_like():
+    data = request.get_json(silent=True) or {}
+    code = data.get('code')
+    token = data.get('token')
+    if not _cloud_code_ok(code):
+        return jsonify({'error': 'bad_code'}), 400
+    entry = REGISTRY.get(token)
+    if not entry:
+        return jsonify({'error': 'token_expired', 'message': '播放凭证已过期，请重新点一下歌再喜欢'}), 410
+    si = entry['song_info']
+    t = data.get('track') or {}
+    def _cm(v):
+        s = str(v if v is not None else '').strip()
+        return '' if s.upper() == 'NULL' else s
+    key = '|'.join(_cm(t.get(k, '')) for k in ('source', 'root_source', 'song_name', 'singers', 'album'))
+    if not key.strip('|'):
+        key = '|'.join(_cm(getattr(si, k, '')) for k in ('source', 'root_source', 'song_name', 'singers', 'album'))
+    try:
+        with _CLOUD_LOCK:
+            d = _cloud_dir(code)
+            items = _cloud_read_index(d)
+            for it in items:
+                if it.get('key') == key:
+                    if os.path.exists(os.path.join(d, 'files', it.get('file', ''))):
+                        return jsonify(it)
+            audio_url = _entry_audio_url(entry)
+            if not audio_url and entry.get('kugou_raw'):
+                try:
+                    audio_url = _kugou_resolve_entry(entry)
+                except Exception:
+                    audio_url = None
+            if not audio_url:
+                return jsonify({'error': 'no_audio', 'message': '音频直链不可用'}), 502
+            ext = str(getattr(si, 'ext', '') or 'mp3').lower()
+            if ext not in _CLOUD_EXTS:
+                ext = 'mp3'
+            sid = hashlib.sha1((code + '|' + key).encode('utf-8')).hexdigest()[:16]
+            filename = sid + '.' + ext
+            final_path = os.path.join(d, 'files', filename)
+            tmp_path = final_path + '.part'
+            headers = dict(entry.get('headers') or {})
+            headers.pop('Range', None)
+            with requests.get(audio_url, headers=headers, cookies=entry.get('cookies') or {}, stream=True, timeout=(15, 240)) as r:
+                if r.status_code not in (200, 206):
+                    return jsonify({'error': 'upstream_failed', 'message': '上游返回 ' + str(r.status_code)}), 502
+                with open(tmp_path, 'wb') as f:
+                    for chunk in r.iter_content(1024 * 256):
+                        if chunk:
+                            f.write(chunk)
+            if not os.path.exists(tmp_path) or os.path.getsize(tmp_path) == 0:
+                try: os.remove(tmp_path)
+                except Exception: pass
+                return jsonify({'error': 'empty_audio'}), 502
+            os.replace(tmp_path, final_path)
+            item = {
+                'id': sid, 'key': key,
+                'song_name': _cm(getattr(si, 'song_name', '')) or _cm(t.get('song_name')) or '未知曲目',
+                'singers': _cm(getattr(si, 'singers', '')) or _cm(t.get('singers')) or '未知艺人',
+                'album': _cm(getattr(si, 'album', '')) or _cm(t.get('album')),
+                'source': _cm(getattr(si, 'source', '')) or _cm(t.get('source')),
+                'root_source': _cm(getattr(si, 'root_source', '')) or _cm(t.get('root_source')),
+                'source_label': str(t.get('source_label') or ''),
+                'provider_label': str(t.get('provider_label') or ''),
+                'ext': ext, 'duration': str(getattr(si, 'duration', '') or t.get('duration') or ''),
+                'duration_s': getattr(si, 'duration_s', None) or t.get('duration_s'),
+                'lossless': bool(getattr(si, 'lossless', False)),
+                'lyric': str(getattr(si, 'lyric', '') or ''),
+                'size': os.path.getsize(final_path), 'file': filename, 'saved_at': int(time.time() * 1000),
+                'cloud': True,
+            }
+            items = [it for it in items if it.get('id') != sid]
+            items.insert(0, item)
+            _cloud_write_index(d, items)
+            return jsonify(item)
+    except Exception as err:
+        return jsonify({'error': 'cloud_upload_failed', 'message': str(err)[:200]}), 502
+
+
+@app.route('/api/cloud/<code>/like/<sid>', methods=['DELETE'])
+def api_cloud_unlike(code, sid):
+    if not _cloud_code_ok(code) or not re.match(r'^[0-9a-f]{16}$', sid or ''):
+        return jsonify({'error': 'bad_request'}), 400
+    with _CLOUD_LOCK:
+        d = _cloud_dir(code)
+        items = _cloud_read_index(d)
+        keep, removed = [], None
+        for it in items:
+            if it.get('id') == sid:
+                removed = it
+            else:
+                keep.append(it)
+        if removed:
+            try: os.remove(os.path.join(d, 'files', removed.get('file', '')))
+            except Exception: pass
+            _cloud_write_index(d, keep)
+    return jsonify({'ok': True})
+
+
+@app.route('/api/cloud/<code>/audio/<sid>')
+def api_cloud_audio(code, sid):
+    if not _cloud_code_ok(code) or not re.match(r'^[0-9a-f]{16}$', sid or ''):
+        return jsonify({'error': 'bad_request'}), 400
+    d = _cloud_dir(code)
+    item = next((it for it in _cloud_read_index(d) if it.get('id') == sid), None)
+    if not item:
+        return jsonify({'error': 'not_found'}), 404
+    path = os.path.join(d, 'files', item.get('file', ''))
+    if not os.path.exists(path):
+        return jsonify({'error': 'file_missing'}), 404
+    size = os.path.getsize(path)
+    start, end, status = 0, size - 1, 200
+    rng = request.headers.get('Range')
+    if rng:
+        m = re.match(r'bytes=(\d*)-(\d*)', rng.strip())
+        if m:
+            if m.group(1):
+                start = int(m.group(1)); end = int(m.group(2)) if m.group(2) else size - 1
+            elif m.group(2):
+                start = max(0, size - int(m.group(2))); end = size - 1
+            if start >= size or end < start:
+                return Response(status=416, headers={'Content-Range': 'bytes */%d' % size})
+            end = min(end, size - 1); status = 206
+    length = end - start + 1
+    def gen():
+        with open(path, 'rb') as f:
+            f.seek(start); left = length
+            while left > 0:
+                chunk = f.read(min(256 * 1024, left))
+                if not chunk: break
+                left -= len(chunk); yield chunk
+    resp = Response(stream_with_context(gen()), status=status, mimetype=_CLOUD_MIME.get(item.get('ext', 'mp3'), 'application/octet-stream'))
+    resp.headers['Accept-Ranges'] = 'bytes'
+    resp.headers['Content-Length'] = str(length)
+    resp.headers['Cache-Control'] = 'private, max-age=3600'
+    if status == 206:
+        resp.headers['Content-Range'] = 'bytes %d-%d/%d' % (start, end, size)
+    return resp
+
+
+@app.route('/api/cloud/health')
+def api_cloud_health():
+    root = _cloud_root()
+    try:
+        os.makedirs(root, exist_ok=True)
+        st = os.statvfs(root) if hasattr(os, 'statvfs') else None
+        return jsonify({'ok': True, 'root': root, 'writable': os.access(root, os.W_OK),
+                        'free_gb': round(st.f_bavail * st.f_frsize / 1073741824, 1) if st else None,
+                        'total_gb': round(st.f_blocks * st.f_frsize / 1073741824, 1) if st else None})
+    except Exception as err:
+        return jsonify({'ok': False, 'root': root, 'error': str(err)[:160]}), 500
 
 
 if __name__ == '__main__':
