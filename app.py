@@ -25,7 +25,7 @@ from musicdl import musicdl
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(HERE, 'static')
 
-APP_VERSION = '1.0.10'
+APP_VERSION = '1.1.0'
 
 # ---------------------------------------------------------------------------
 # 配置
@@ -113,7 +113,7 @@ class TrackRegistry:
         self._order = []
         self._max = max_items
 
-    def add(self, song_info, source):
+    def add(self, song_info, source, extra=None):
         token = uuid.uuid4().hex[:16]
         client = MANAGER.client(source)
         headers = dict(getattr(client, 'default_download_headers', {}) or {})
@@ -121,13 +121,16 @@ class TrackRegistry:
         cookies = dict(getattr(client, 'default_download_cookies', {}) or {})
         cookies.update(dict(getattr(song_info, 'default_download_cookies', {}) or {}))
         with self._lock:
-            self._tracks[token] = {
+            rec = {
                 'song_info': song_info,
                 'source': source,
                 'headers': headers,
                 'cookies': cookies,
                 'created': time.time(),
             }
+            if extra:
+                rec.update(extra)
+            self._tracks[token] = rec
             self._order.append(token)
             while len(self._order) > self._max:
                 old = self._order.pop(0)
@@ -525,6 +528,12 @@ def api_stream(token):
     entry = REGISTRY.get(token)
     if not entry:
         return jsonify({'error': 'token_expired'}), 404
+    if not _entry_audio_url(entry) and entry.get('kugou_raw'):
+        # 懒解析：只有真正点播/下载时才向聚合站解析直链，并按全局限速+退避执行
+        try:
+            _kugou_resolve_entry(entry)
+        except Exception as err:
+            return jsonify({'error': 'kugou_resolve_failed', 'message': str(err)[:200]}), 502
     url = _entry_audio_url(entry)
     if not url:
         return jsonify({'error': 'no_audio_url'}), 404
@@ -599,7 +608,13 @@ def api_lyric(token):
     entry = REGISTRY.get(token)
     if not entry:
         return jsonify({'lyric': '', 'expired': True})
-    return jsonify({'lyric': getattr(entry['song_info'], 'lyric', '') or '', 'expired': False})
+    lyric = getattr(entry['song_info'], 'lyric', None)
+    if not lyric and entry.get('kugou_raw'):
+        try:
+            lyric = _kugou_fetch_lyric(entry)
+        except Exception:
+            lyric = ''
+    return jsonify({'lyric': lyric or '', 'expired': False})
 
 
 def _norm(s):
@@ -655,6 +670,193 @@ def api_resolve():
         return jsonify(payload)
     except Exception as err:
         return jsonify({'error': 'resolve_failed', 'message': str(err)[:200]}), 502
+
+
+# ---------------------------------------------------------------------------
+# 酷狗懒解析（v1.1.0）：搜索只拿列表，点播时才解析直链
+# 全局限速 1.2s/请求 + 429 指数退避 + 直链缓存，避免 jbsou 按 IP 限流
+# ---------------------------------------------------------------------------
+_KG_GATE = threading.RLock()
+_KG_SESSION = None
+_KG_LAST = 0.0
+_KG_CACHE = {}
+_KG_HOME = 'https://www.jbsou.cn/'
+_KG_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/151.0.0.0 Safari/537.36'
+_KG_INTERVAL = 1.25
+
+
+def _kg_headers():
+    return {'Origin': _KG_HOME.rstrip('/'), 'X-Requested-With': 'XMLHttpRequest', 'Referer': _KG_HOME,
+            'Accept': 'application/json, text/javascript, */*; q=0.01'}
+
+
+def _kg_wait_locked():
+    global _KG_LAST
+    wait = _KG_INTERVAL - (time.time() - _KG_LAST)
+    if wait > 0:
+        time.sleep(wait)
+    _KG_LAST = time.time()
+
+
+def _kg_session_locked():
+    global _KG_SESSION
+    if _KG_SESSION is None:
+        s = requests.Session()
+        s.headers.update({'User-Agent': _KG_UA})
+        try:
+            r = s.get(_KG_HOME, timeout=12, verify=False)
+            mm = re.search(r'document\.cookie="mk_visit=([^;"]+)', r.text)
+            if mm:
+                s.cookies.set('mk_visit', mm.group(1), domain='www.jbsou.cn', path='/')
+            s.get(_KG_HOME, timeout=12, verify=False)
+        except Exception:
+            pass
+        _KG_SESSION = s
+    return _KG_SESSION
+
+
+def _kg_backoff(attempt, retry_after=None):
+    if retry_after:
+        try:
+            v = float(retry_after)
+            if 0 < v <= 30:
+                time.sleep(v); return
+        except Exception:
+            pass
+    time.sleep(min(10.0, 1.5 * (2 ** attempt)))
+
+
+def _kugou_aggregate_search(keyword, deadline, emit):
+    """酷狗搜索：只调用一次聚合站搜索接口，直接返回 8 条列表（不解析直链/歌词）。"""
+    from musicdl.modules.utils.data import SongInfo as _SongInfo
+    count = 0
+    with _KG_GATE:
+        sess = _kg_session_locked()
+        data = None
+        for attempt in range(4):
+            if time.time() > deadline:
+                break
+            _kg_wait_locked()
+            try:
+                rr = sess.post(_KG_HOME, data={'input': keyword, 'filter': 'name', 'type': 'kugou', 'page': '1'},
+                               headers=_kg_headers(), timeout=20, verify=False)
+                if rr.status_code == 429:
+                    _kg_backoff(attempt, rr.headers.get('Retry-After')); continue
+                data = (rr.json() or {}).get('data') or []
+                break
+            except Exception:
+                time.sleep(0.8)
+        if not data:
+            return 0
+        seen = set()
+        for x in data:
+            sid = str(x.get('songid') or '')
+            if not sid or not x.get('url') or sid in seen:
+                continue
+            seen.add(sid)
+            si = _SongInfo(source='KugouMusicClient', root_source='kugou',
+                           song_name=str(x.get('name') or '未知曲目').strip(),
+                           singers=str(x.get('artist') or '未知艺人').replace('/', ', ').strip(),
+                           album=str(x.get('album') or '').strip(), ext='', file_size_bytes=None, file_size='',
+                           identifier=sid, duration_s=None, duration='', lyric=None, cover_url='',
+                           download_url=None, download_url_status={})
+            token = REGISTRY.add(si, 'KugouMusicClient', extra={'kugou_raw': x})
+            emit('result', _track_payload(si, token))
+            count += 1
+            if count >= SEARCH_SIZE_PER_SOURCE:
+                break
+    return count
+
+
+def _kugou_resolve_entry(entry):
+    """按需解析一首酷狗歌的真实音频直链（串行 + 全局限速 + 429 退避 + 30 分钟缓存）。"""
+    global _KG_LAST
+    import urllib.parse as _up
+    si = entry['song_info']
+    raw = entry.get('kugou_raw') or {}
+    sid = str(si.identifier)
+    with _KG_GATE:
+        if isinstance(si.download_url, str) and si.download_url.startswith('http'):
+            return si.download_url
+        cached = _KG_CACHE.get(sid)
+        if cached and time.time() - cached[1] < 1800:
+            si.download_url, si.ext = cached[0], cached[2]
+            return si.download_url
+        sess = _kg_session_locked()
+        url_full = _up.urljoin(_KG_HOME, raw.get('url', ''))
+        audio_url = None
+        for attempt in range(6):
+            _kg_wait_locked()
+            try:
+                rr = sess.get(url_full, headers={'X-Requested-With': 'XMLHttpRequest', 'Referer': _KG_HOME},
+                              timeout=15, verify=False, allow_redirects=False)
+                if rr.status_code in (301, 302, 303, 307, 308) and rr.headers.get('Location'):
+                    audio_url = rr.headers['Location']; break
+                if rr.status_code == 429:
+                    _kg_backoff(attempt, rr.headers.get('Retry-After')); continue
+                try:
+                    jj = rr.json()
+                    dd = jj.get('data')
+                    u = (dd.get('url') if isinstance(dd, dict) else None) or jj.get('url')
+                    if isinstance(u, str) and u.startswith('http'):
+                        audio_url = u; break
+                except Exception:
+                    pass
+            except Exception:
+                pass
+            time.sleep(0.6)
+        if not audio_url:
+            raise RuntimeError('kugou url resolve failed after retries')
+        ext = 'mp3'
+        try:
+            pr = sess.get(audio_url, headers={'User-Agent': _KG_UA, 'Referer': 'https://www.kugou.com/', 'Range': 'bytes=0-1023'},
+                          timeout=10, verify=False, stream=True)
+            head_bytes = next(pr.iter_content(1024), b'')
+            pr.close()
+            if head_bytes[:4] == b'fLaC':
+                ext = 'flac'
+        except Exception:
+            pass
+        si.download_url = audio_url
+        si.ext = ext
+        _KG_CACHE[sid] = (audio_url, time.time(), ext)
+        return audio_url
+
+
+def _kugou_fetch_lyric(entry):
+    """按需获取酷狗歌词（同样走全局限速，成功拿到后写回 SongInfo）。"""
+    import urllib.parse as _up
+    si = entry['song_info']
+    raw = entry.get('kugou_raw') or {}
+    if not raw.get('lrc'):
+        return ''
+    with _KG_GATE:
+        if getattr(si, 'lyric', None):
+            return si.lyric
+        sess = _kg_session_locked()
+        url = _up.urljoin(_KG_HOME, raw.get('lrc', ''))
+        for attempt in range(3):
+            _kg_wait_locked()
+            try:
+                lr = sess.get(url, headers={'X-Requested-With': 'XMLHttpRequest', 'Referer': _KG_HOME}, timeout=12, verify=False)
+                if lr.status_code == 429:
+                    _kg_backoff(attempt, lr.headers.get('Retry-After')); continue
+                if lr.status_code == 200 and lr.text:
+                    lyric = lr.text.split('</script>', 1)[-1].strip()
+                    si.lyric = lyric
+                    times = []
+                    for mm in re.finditer(r'\[(\d{1,2}):(\d{1,2})(?:[.:](\d{1,3}))?\]', lyric):
+                        frac = int(mm.group(3) or 0)
+                        if mm.group(3) and len(mm.group(3)) == 2: frac *= 10
+                        elif mm.group(3) and len(mm.group(3)) == 1: frac *= 100
+                        times.append(int(mm.group(1)) * 60 + int(mm.group(2)) + frac / 1000.0)
+                    if times:
+                        si.duration_s = int(max(times))
+                        si.duration = '%02d:%02d' % (si.duration_s // 60, si.duration_s % 60)
+                    return lyric
+            except Exception:
+                time.sleep(0.6)
+        return ''
 
 
 if __name__ == '__main__':
