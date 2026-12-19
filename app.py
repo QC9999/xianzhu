@@ -17,6 +17,7 @@ import uuid
 import json
 import hashlib
 import secrets
+import shutil
 import queue
 import threading
 import requests
@@ -27,7 +28,7 @@ from musicdl import musicdl
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(HERE, 'static')
 
-APP_VERSION = '1.3.4'
+APP_VERSION = '1.3.5'
 
 # ---------------------------------------------------------------------------
 # 配置
@@ -970,6 +971,31 @@ def api_cloud_like():
             sid = hashlib.sha1((code + '|' + key).encode('utf-8')).hexdigest()[:16]
             filename = sid + '.' + ext
             final_path = os.path.join(d, 'files', filename)
+            # 跨同步码合并优化：同一首歌已经在其它同步码的云端库里时，直接服务器本地复制，
+            # 不再重复从上游下载（也避免大 FLAC 上传超时或上游链接过期）
+            for other_code in os.listdir(_cloud_root()):
+                if other_code == code or not _cloud_code_ok(other_code):
+                    continue
+                other_dir = os.path.join(_cloud_root(), other_code)
+                for oit in _cloud_read_index(other_dir):
+                    if oit.get('key') != key:
+                        continue
+                    src = os.path.join(other_dir, 'files', oit.get('file', ''))
+                    if not os.path.exists(src) or os.path.getsize(src) == 0:
+                        continue
+                    oext = str(oit.get('ext', 'mp3')).lower()
+                    if oext not in _CLOUD_EXTS:
+                        oext = 'mp3'
+                    ofilename = sid + '.' + oext
+                    ofinal = os.path.join(d, 'files', ofilename)
+                    shutil.copyfile(src, ofinal)
+                    item = dict(oit)
+                    item.update({'id': sid, 'file': ofilename, 'ext': oext, 'size': os.path.getsize(ofinal),
+                                 'saved_at': int(time.time() * 1000), 'cloud': True})
+                    items = [it for it in items if it.get('id') != sid]
+                    items.insert(0, item)
+                    _cloud_write_index(d, items)
+                    return jsonify(item)
             tmp_path = final_path + '.part'
             headers = dict(entry.get('headers') or {})
             headers.pop('Range', None)
