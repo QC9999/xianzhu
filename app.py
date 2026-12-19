@@ -1,0 +1,482 @@
+# -*- coding: utf-8 -*-
+"""弦柱 · 音乐播放器后端（基于 CharlesPikachu/musicdl）
+
+在 musicdl 官方 Web 播放器示例（claudeai-modern-web-music-player）的基础上改造：
+  * 流式搜索（SSE，多源并发、逐条返回、单源超时保护）
+  * 音频代理（转发 Range，支持边下边播与拖动进度）
+  * 封面代理、歌词接口
+  * /api/resolve：收藏/歌单/最近播放里的曲目在 token 失效后按元数据重新解析
+
+收藏、歌单、最近播放、本地音乐库均保存在客户端（localStorage / IndexedDB），
+服务端不落盘，适配免费云主机的临时文件系统。
+"""
+import os
+import re
+import time
+import uuid
+import json
+import queue
+import threading
+import requests
+from flask import Flask, request, Response, jsonify, send_from_directory, stream_with_context
+
+from musicdl import musicdl
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+STATIC_DIR = os.path.join(HERE, 'static')
+
+APP_VERSION = '1.0.0'
+
+# ---------------------------------------------------------------------------
+# 配置
+# ---------------------------------------------------------------------------
+SUPPORTED_SOURCES = {
+    'MiguMusicClient':    {'label': '咪咕音乐', 'short': 'Migu',    'default': True},
+    'NeteaseMusicClient': {'label': '网易云音乐', 'short': 'Netease', 'default': False},
+    'QQMusicClient':      {'label': 'QQ音乐',   'short': 'QQ',      'default': False},
+    'KuwoMusicClient':    {'label': '酷我音乐', 'short': 'Kuwo',    'default': False},
+}
+SOURCE_ORDER = ['MiguMusicClient', 'NeteaseMusicClient', 'QQMusicClient', 'KuwoMusicClient']
+
+SEARCH_SIZE_PER_SOURCE = int(os.environ.get('SEARCH_SIZE_PER_SOURCE', '6'))
+PER_SOURCE_TIMEOUT = float(os.environ.get('PER_SOURCE_TIMEOUT', '35'))
+RESULT_EXT_TO_MIME = {
+    'mp3': 'audio/mpeg', 'flac': 'audio/flac', 'wav': 'audio/wav',
+    'm4a': 'audio/mp4', 'aac': 'audio/aac', 'ape': 'audio/x-ape', 'ogg': 'audio/ogg',
+    'opus': 'audio/ogg', 'wma': 'audio/x-ms-wma',
+}
+DEFAULT_UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+              '(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36')
+
+
+# ---------------------------------------------------------------------------
+# musicdl 客户端管理
+# ---------------------------------------------------------------------------
+class ClientManager:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._mc = None
+
+    def _build(self):
+        cfg = {s: {'search_size_per_source': SEARCH_SIZE_PER_SOURCE, 'disable_print': True}
+               for s in SUPPORTED_SOURCES}
+        return musicdl.MusicClient(music_sources=list(SUPPORTED_SOURCES.keys()),
+                                   init_music_clients_cfg=cfg)
+
+    def client(self, source):
+        with self._lock:
+            if self._mc is None:
+                self._mc = self._build()
+        return self._mc.music_clients[source]
+
+
+MANAGER = ClientManager()
+
+
+# ---------------------------------------------------------------------------
+# 已解析曲目注册表：token -> 曲目信息（仅内存，服务重启后失效，前端会重新解析）
+# ---------------------------------------------------------------------------
+class TrackRegistry:
+    def __init__(self, max_items=4000):
+        self._lock = threading.Lock()
+        self._tracks = {}
+        self._order = []
+        self._max = max_items
+
+    def add(self, song_info, source):
+        token = uuid.uuid4().hex[:16]
+        client = MANAGER.client(source)
+        headers = dict(getattr(client, 'default_download_headers', {}) or {})
+        headers.update(dict(getattr(song_info, 'default_download_headers', {}) or {}))
+        cookies = dict(getattr(client, 'default_download_cookies', {}) or {})
+        cookies.update(dict(getattr(song_info, 'default_download_cookies', {}) or {}))
+        with self._lock:
+            self._tracks[token] = {
+                'song_info': song_info,
+                'source': source,
+                'headers': headers,
+                'cookies': cookies,
+                'created': time.time(),
+            }
+            self._order.append(token)
+            while len(self._order) > self._max:
+                old = self._order.pop(0)
+                self._tracks.pop(old, None)
+        return token
+
+    def get(self, token):
+        with self._lock:
+            return self._tracks.get(token)
+
+    def find_by_song(self, source, song_info):
+        """同一首歌重复出现时复用已有 token（避免注册表膨胀）。"""
+        ident = str(getattr(song_info, 'identifier', '') or '')
+        with self._lock:
+            for tok, rec in self._tracks.items():
+                s = rec['song_info']
+                if rec['source'] == source and ident and str(getattr(s, 'identifier', '')) == ident:
+                    return tok
+        return None
+
+
+REGISTRY = TrackRegistry()
+
+
+def _plain(v):
+    s = '' if v is None else str(v).strip()
+    return '' if s.upper() in ('NULL', 'NONE', 'UNDEFINED') else s
+
+
+def _track_payload(song_info, token):
+    ext = _plain(getattr(song_info, 'ext', '')).lower().lstrip('.')
+    source = _plain(getattr(song_info, 'source', ''))
+    duration_s = getattr(song_info, 'duration_s', None)
+    try:
+        duration_s = int(duration_s) if duration_s not in (None, '') else None
+    except Exception:
+        duration_s = None
+    return {
+        'token': token,
+        'source': source,
+        'source_key': source,
+        'source_label': SUPPORTED_SOURCES.get(source, {}).get('label', source),
+        'source_short': SUPPORTED_SOURCES.get(source, {}).get('short', source),
+        'song_name': _plain(song_info.song_name) or '未知曲目',
+        'singers': _plain(song_info.singers) or '未知艺人',
+        'album': _plain(song_info.album),
+        'ext': ext,
+        'file_size': _plain(song_info.file_size),
+        'duration': _plain(song_info.duration),
+        'duration_s': duration_s,
+        'cover_url': '/api/cover/' + token,
+        'has_lyric': bool(getattr(song_info, 'lyric', None)),
+        'lossless': ext in {'flac', 'wav', 'ape', 'alac'},
+        'bitrate': getattr(song_info, 'bitrate', None),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 流式搜索
+# ---------------------------------------------------------------------------
+class _NullProgress:
+    def add_task(self, *a, **k): return 0
+    def update(self, *a, **k): pass
+    def advance(self, *a, **k): pass
+    def __getattr__(self, _): return lambda *a, **k: None
+
+
+def search_stream(keyword, sources):
+    """多源并发，每个源内部边解析边把结果通过 SSE 推给前端。"""
+    out = queue.Queue()
+    seen_identifiers = set()
+    seen_lock = threading.Lock()
+    active = {'n': 0}
+
+    def emit(event, data):
+        out.put('event: %s\ndata: %s\n\n' % (event, json.dumps(data, ensure_ascii=False)))
+
+    def run_source(source):
+        try:
+            client = MANAGER.client(source)
+            progress = _NullProgress()
+            try:
+                search_urls = client._constructsearchurls(keyword=keyword, rule={}, request_overrides={})
+            except Exception as err:
+                emit('source_error', {'source': source, 'message': str(err)})
+                return
+            buckets = [[] for _ in search_urls]
+            threads = []
+            for i, url in enumerate(search_urls):
+                t = threading.Thread(target=_safe_search, args=(client, keyword, url, buckets[i], progress), daemon=True)
+                t.start()
+                threads.append(t)
+
+            deadline = time.time() + PER_SOURCE_TIMEOUT
+            cursors = [0] * len(buckets)
+            count = 0
+            while True:
+                count += _drain(buckets, cursors, source, seen_identifiers, seen_lock, emit)
+                alive = any(t.is_alive() for t in threads)
+                if not alive or time.time() > deadline:
+                    break
+                time.sleep(0.12)
+            count += _drain(buckets, cursors, source, seen_identifiers, seen_lock, emit)
+            timed_out = any(t.is_alive() for t in threads)
+            emit('source_done', {'source': source, 'count': count, 'timed_out': timed_out})
+        except Exception as err:
+            emit('source_error', {'source': source, 'message': str(err)})
+        finally:
+            with seen_lock:
+                active['n'] -= 1
+                if active['n'] == 0:
+                    out.put(None)
+
+    valid = [s for s in SOURCE_ORDER if s in sources]
+    if not valid:
+        yield 'event: done\ndata: {"count": 0}\n\n'
+        return
+
+    active['n'] = len(valid)
+    for source in valid:
+        emit('source_start', {'source': source, 'label': SUPPORTED_SOURCES[source]['label']})
+        threading.Thread(target=run_source, args=(source,), daemon=True).start()
+
+    total = 0
+    while True:
+        msg = out.get()
+        if msg is None:
+            break
+        if msg.startswith('event: result'):
+            total += 1
+        yield msg
+    yield 'event: done\ndata: {"count": %d}\n\n' % total
+
+
+def _safe_search(client, keyword, url, bucket, progress):
+    try:
+        client._search(keyword=keyword, search_url=url, request_overrides={},
+                       song_infos=bucket, progress=progress)
+    except Exception as err:
+        # 单条搜索失败不应影响其它页面/音源，但要在日志里留痕便于排查
+        try:
+            import sys
+            sys.stderr.write('[search] %s failed: %r\n' % (getattr(client, 'source', '?'), err))
+        except Exception:
+            pass
+
+
+def _drain(buckets, cursors, source, seen, lock, emit):
+    emitted = 0
+    for i, bucket in enumerate(buckets):
+        while cursors[i] < len(bucket):
+            song_info = bucket[cursors[i]]
+            cursors[i] += 1
+            try:
+                ident = str(getattr(song_info, 'identifier', None))
+                with lock:
+                    if ident and ident in seen:
+                        continue
+                    if ident:
+                        seen.add(ident)
+                token = REGISTRY.find_by_song(source, song_info) or REGISTRY.add(song_info, source)
+                emit('result', _track_payload(song_info, token))
+                emitted += 1
+            except Exception:
+                continue
+    return emitted
+
+
+# ---------------------------------------------------------------------------
+# Flask 应用
+# ---------------------------------------------------------------------------
+app = Flask(__name__, static_folder=None)
+try:
+    app.json.ensure_ascii = False
+except Exception:
+    pass
+requests.packages.urllib3.disable_warnings()
+
+
+@app.after_request
+def _headers(resp):
+    resp.headers.setdefault('X-Content-Type-Options', 'nosniff')
+    if request.path.startswith('/api/'):
+        resp.headers['Cache-Control'] = 'no-store'
+    return resp
+
+
+@app.route('/')
+def index():
+    return send_from_directory(STATIC_DIR, 'index.html', max_age=0)
+
+
+@app.route('/static/<path:fname>')
+def static_files(fname):
+    return send_from_directory(STATIC_DIR, fname, max_age=3600)
+
+
+@app.route('/favicon.ico')
+def favicon():
+    return send_from_directory(STATIC_DIR, 'favicon.ico', max_age=86400)
+
+
+@app.route('/healthz')
+def healthz():
+    return jsonify({'ok': True, 'app': 'xianzhu', 'version': APP_VERSION, 'sources': SOURCE_ORDER})
+
+
+@app.route('/api/sources')
+def api_sources():
+    return jsonify([
+        {'id': sid, 'label': SUPPORTED_SOURCES[sid]['label'],
+         'short': SUPPORTED_SOURCES[sid]['short'], 'default': SUPPORTED_SOURCES[sid]['default']}
+        for sid in SOURCE_ORDER
+    ])
+
+
+@app.route('/api/search')
+def api_search():
+    keyword = (request.args.get('q') or '').strip()
+    raw_sources = (request.args.get('sources') or '').strip()
+    sources = [s for s in raw_sources.split(',') if s in SUPPORTED_SOURCES]
+    if not sources:
+        sources = [s for s in SOURCE_ORDER if SUPPORTED_SOURCES[s]['default']]
+    if not keyword:
+        return jsonify({'error': '请输入搜索关键词'}), 400
+    if len(keyword) > 100:
+        keyword = keyword[:100]
+
+    @stream_with_context
+    def generate():
+        yield 'retry: 10000\n\n'
+        for msg in search_stream(keyword, sources):
+            yield msg
+
+    return Response(generate(), mimetype='text/event-stream',
+                    headers={'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no', 'Connection': 'keep-alive'})
+
+
+def _entry_audio_url(entry):
+    url = getattr(entry['song_info'], 'download_url', None)
+    return url if isinstance(url, str) and url.startswith('http') else None
+
+
+@app.route('/api/stream/<token>')
+def api_stream(token):
+    """代理上游音频并透传 Range，支持边听边缓存与拖动进度。"""
+    entry = REGISTRY.get(token)
+    if not entry:
+        return jsonify({'error': 'token_expired'}), 404
+    url = _entry_audio_url(entry)
+    if not url:
+        return jsonify({'error': 'no_audio_url'}), 404
+    song = entry['song_info']
+    headers = dict(entry['headers'] or {})
+    headers.setdefault('User-Agent', DEFAULT_UA)
+    # 有些 CDN 对压缩编码敏感，音频请求不要 gzip
+    headers['Accept-Encoding'] = 'identity'
+    rng = request.headers.get('Range')
+    if rng:
+        headers['Range'] = rng
+    try:
+        up = requests.get(url, headers=headers, cookies=entry['cookies'] or {}, stream=True,
+                          timeout=(10, 30), verify=False)
+    except Exception as err:
+        return jsonify({'error': 'upstream_error', 'message': str(err)[:200]}), 502
+    if up.status_code >= 400:
+        code = up.status_code
+        up.close()
+        return jsonify({'error': 'upstream_http_%d' % code}), 502 if code != 404 else 404
+    ext = (str(song.ext) or 'mp3').lstrip('.').lower()
+    resp_headers = {
+        'Content-Type': RESULT_EXT_TO_MIME.get(ext, 'application/octet-stream'),
+        'Accept-Ranges': 'bytes',
+        'Cache-Control': 'no-store',
+    }
+    for h in ('Content-Length', 'Content-Range'):
+        if h in up.headers:
+            resp_headers[h] = up.headers[h]
+    # 上游若未返回 Content-Length，可尝试从 song_info 推断总长度
+    if 'Content-Length' not in resp_headers and not rng:
+        try:
+            size = int(getattr(song, 'file_size_bytes', 0) or 0)
+            if size > 0:
+                resp_headers['Content-Length'] = str(size)
+        except Exception:
+            pass
+
+    def generate():
+        try:
+            for chunk in up.iter_content(chunk_size=64 * 1024):
+                if chunk:
+                    yield chunk
+        finally:
+            up.close()
+
+    return Response(stream_with_context(generate()), status=up.status_code, headers=resp_headers)
+
+
+@app.route('/api/cover/<token>')
+def api_cover(token):
+    entry = REGISTRY.get(token)
+    if not entry:
+        return '', 404
+    url = getattr(entry['song_info'], 'cover_url', None)
+    if not isinstance(url, str) or not url.startswith('http'):
+        return '', 404
+    headers = {'User-Agent': (entry['headers'] or {}).get('User-Agent', DEFAULT_UA), 'Accept': 'image/*,*/*;q=0.8'}
+    try:
+        up = requests.get(url, headers=headers, timeout=(10, 20), verify=False)
+        if up.status_code != 200 or not up.content:
+            return '', up.status_code if up.status_code != 200 else 404
+        return Response(up.content, status=200,
+                        headers={'Content-Type': up.headers.get('Content-Type', 'image/jpeg'),
+                                 'Cache-Control': 'public, max-age=3600'})
+    except Exception:
+        return '', 502
+
+
+@app.route('/api/lyric/<token>')
+def api_lyric(token):
+    entry = REGISTRY.get(token)
+    if not entry:
+        return jsonify({'lyric': '', 'expired': True})
+    return jsonify({'lyric': getattr(entry['song_info'], 'lyric', '') or '', 'expired': False})
+
+
+def _norm(s):
+    return re.sub(r'[\s\-_/·.,，。!！?？()（）\[\]【】\'"‘’“”]', '', str(s or '').lower())
+
+
+@app.route('/api/resolve')
+def api_resolve():
+    """按元数据重新搜索并解析出可播放 token（收藏/歌单/最近播放失效后使用）。"""
+    name = (request.args.get('name') or '').strip()
+    singers = (request.args.get('singers') or '').strip()
+    source = (request.args.get('source') or '').strip()
+    if not name:
+        return jsonify({'error': 'missing name'}), 400
+    if source not in SUPPORTED_SOURCES:
+        source = 'MiguMusicClient'
+    query = (name + ' ' + singers).strip()[:100]
+    try:
+        client = MANAGER.client(source)
+        # 单源搜索（阻塞，但在独立请求线程中），限制线程数减少上游压力
+        results = client.search(keyword=query, num_threadings=3, request_overrides={}, rule={})
+        if not isinstance(results, list) or not results:
+            return jsonify({'error': 'not_found', 'source': source}), 404
+        nn, ns = _norm(name), _norm(singers)
+        best, best_score = None, -1
+        for r in results:
+            if not isinstance(getattr(r, 'download_url', None), str) or not str(r.download_url).startswith('http'):
+                continue
+            rn, rs = _norm(getattr(r, 'song_name', '')), _norm(getattr(r, 'singers', ''))
+            score = 0
+            if rn == nn:
+                score += 60
+            elif nn and (nn in rn or rn in nn):
+                score += 30
+            if ns and rs:
+                if rs == ns:
+                    score += 30
+                else:
+                    ns_parts = [p for p in re.split(r'[/、,&]', ns) if p]
+                    rs_parts = [p for p in re.split(r'[/、,&]', rs) if p]
+                    score += 8 * sum(1 for p in ns_parts if p and any(p in q or q in p for q in rs_parts))
+            if score > best_score:
+                best, best_score = r, score
+        if best is None:
+            return jsonify({'error': 'not_found', 'source': source}), 404
+        token = REGISTRY.add(best, source)
+        payload = _track_payload(best, token)
+        payload['resolved'] = True
+        return jsonify(payload)
+    except Exception as err:
+        return jsonify({'error': 'resolve_failed', 'message': str(err)[:200]}), 502
+
+
+if __name__ == '__main__':
+    port = int(os.environ.get('PORT', 5000))
+    host = os.environ.get('HOST', '127.0.0.1')
+    print('\n  弦柱 music player running at  http://%s:%d\n' % (host, port))
+    app.run(host=host, port=port, threaded=True, debug=False)
