@@ -25,7 +25,7 @@ from musicdl import musicdl
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(HERE, 'static')
 
-APP_VERSION = '1.0.2'
+APP_VERSION = '1.0.3'
 
 # ---------------------------------------------------------------------------
 # 配置
@@ -35,8 +35,12 @@ SUPPORTED_SOURCES = {
     'MituMusicClient':     {'label': '米兔音乐', 'short': 'Mitu',     'default': True},
     'JBSouMusicClient':    {'label': '煎饼搜',   'short': 'JBSou',    'default': True},
     'BodianMusicClient':   {'label': '波点音乐', 'short': 'Bodian',   'default': False},
+    'NeteaseMusicClient':  {'label': '网易云音乐', 'short': 'Netease', 'default': False},
+    'QQMusicClient':       {'label': 'QQ音乐',   'short': 'QQ',       'default': False},
+    'KugouMusicClient':    {'label': '酷狗音乐', 'short': 'Kugou',    'default': False},
 }
-SOURCE_ORDER = ['KuwoMusicClient', 'MituMusicClient', 'JBSouMusicClient', 'BodianMusicClient']
+SOURCE_ORDER = ['KuwoMusicClient', 'MituMusicClient', 'JBSouMusicClient', 'BodianMusicClient',
+                'NeteaseMusicClient', 'QQMusicClient', 'KugouMusicClient']
 
 SEARCH_SIZE_PER_SOURCE = int(os.environ.get('SEARCH_SIZE_PER_SOURCE', '4'))
 PER_SOURCE_TIMEOUT = float(os.environ.get('PER_SOURCE_TIMEOUT', '22'))
