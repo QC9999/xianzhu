@@ -25,7 +25,7 @@ from musicdl import musicdl
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(HERE, 'static')
 
-APP_VERSION = '1.0.6'
+APP_VERSION = '1.0.7'
 
 # ---------------------------------------------------------------------------
 # 配置
@@ -49,7 +49,7 @@ ROOT_PLATFORM_LABELS = {
     'migu': '咪咕音乐', 'qianqian': '千千音乐',
 }
 
-SEARCH_SIZE_PER_SOURCE = int(os.environ.get('SEARCH_SIZE_PER_SOURCE', '4'))
+SEARCH_SIZE_PER_SOURCE = int(os.environ.get('SEARCH_SIZE_PER_SOURCE', '8'))
 PER_SOURCE_TIMEOUT = float(os.environ.get('PER_SOURCE_TIMEOUT', '26'))
 RESULT_EXT_TO_MIME = {
     'mp3': 'audio/mpeg', 'flac': 'audio/flac', 'wav': 'audio/wav',
