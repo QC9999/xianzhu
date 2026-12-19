@@ -60,6 +60,10 @@ const state = {
   tokenCache: new Map(),
   cloudMap: new Map(),
   cloudCode: null,
+  cloudStatusText: '',
+  cloudUploading: new Set(),
+  cloudSyncTried: new Set(),
+  cloudSyncing: false,
   retried: false,
   lyrics: [],
   lyricIndex: -1,
@@ -90,10 +94,11 @@ function fmtSize(n) {
   return Math.round(n / 1024) + ' KB';
 }
 function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
-function tkey(t) { return [t.source || t.source_key || '', t.root_source || '', t.song_name || '', t.singers || '', t.album || ''].join('|'); }
+function cleanAlbum(v) { const s = String(v == null ? '' : v).trim(); return s.toUpperCase() === 'NULL' ? '' : s; }
+function tkey(t) { return [t.source || t.source_key || '', t.root_source || '', t.song_name || '', t.singers || '', cleanAlbum(t.album)].join('|'); }
 function refOf(t) {
   return {
-    song_name: t.song_name || '未知曲目', singers: t.singers || '未知艺人', album: t.album || '',
+    song_name: t.song_name || '未知曲目', singers: t.singers || '未知艺人', album: cleanAlbum(t.album),
     source: t.source || t.source_key || 'MiguMusicClient', source_label: t.source_label || '',
     root_source: t.root_source || '', provider_label: t.provider_label || '',
     ext: t.ext || '', duration: t.duration || '', duration_s: t.duration_s || null, lossless: !!t.lossless
@@ -352,7 +357,8 @@ function renderLiked() {
     '<div class="cloud-sync">' +
       '<div class="cs-row"><span class="cs-label">我的云端同步码</span><code class="cs-code" id="cloudCodeText">' + esc(cloudCode()) + '</code><button class="cs-btn" id="cloudCopyBtn">复制</button></div>' +
       '<div class="cs-row cs-input-row"><input id="cloudCodeInput" type="text" maxlength="64" placeholder="粘贴另一台设备的同步码，例如 xz4f9a..." autocomplete="off" spellcheck="false"><button class="red-btn cs-save-btn" id="cloudCodeSave">使用此同步码</button></div>' +
-      '<div class="cs-hint">电脑和手机填同一个同步码，就能共用「我的喜欢」里的云端歌曲；红心歌曲点开直接在线播放。</div>' +
+      '<div class="cs-hint">电脑和手机填同一个同步码后，两端本机已有的喜欢也会自动上传合并到云端；之后任一台新增/取消红心都会同步到另一端。</div>' +
+      '<div class="cs-status" id="cloudSyncStatus">' + esc(state.cloudStatusText || '') + '</div>' +
     '</div>' +
     (state.liked.length
       ? listHeadHTML() + '<div class="track-list">' + state.viewItems.map((it, i) => rowHTML(it.track, i, 'ref', { downloaded: localExists(it.track) || state.cloudMap.has(tkey(it.track)) })).join('') + '</div>'
@@ -606,46 +612,110 @@ function cloudCode() {
 function cloudAudioUrl(item) {
   return '/api/cloud/' + encodeURIComponent(cloudCode()) + '/audio/' + encodeURIComponent(item.id);
 }
+function cloudUniqueCount() {
+  return new Set(Array.from(state.cloudMap.values()).map(it => it.id || it.key)).size;
+}
+function updateCloudSyncText(text) {
+  if (text !== undefined) state.cloudStatusText = text;
+  const el = $('#cloudSyncStatus');
+  if (el) el.textContent = state.cloudStatusText || '';
+}
+function cloudKnownGet(code) {
+  const m = LS.get('xz_cloud_known', {});
+  return new Set(Array.isArray(m[code]) ? m[code] : []);
+}
+function cloudKnownSet(code, set) {
+  const m = LS.get('xz_cloud_known', {});
+  m[code] = Array.from(set);
+  LS.set('xz_cloud_known', m);
+}
 async function loadCloudLibrary(replaceLiked) {
   try {
-    const r = await fetch('/api/cloud/' + encodeURIComponent(cloudCode()) + '/library', { cache: 'no-store' });
-    if (!r.ok) return;
+    const codeAtStart = cloudCode();
+    const r = await fetch('/api/cloud/' + encodeURIComponent(codeAtStart) + '/library', { cache: 'no-store' });
+    if (!r.ok) { updateCloudSyncText('读取云端喜欢失败（HTTP ' + r.status + '）'); return false; }
+    if (codeAtStart !== cloudCode()) return false;
     const list = await r.json();
+    const arr = Array.isArray(list) ? list : [];
     const cm = new Map();
-    (Array.isArray(list) ? list : []).forEach(it => { cm.set(it.key, it); cm.set(tkey(refOf(it)), it); });
+    arr.forEach(it => { cm.set(it.key, it); cm.set(tkey(refOf(it)), it); });
     state.cloudMap = cm;
-    const cloudLiked = (Array.isArray(list) ? list : []).map(it => refOf(it));
-    let changed = false;
-    if (replaceLiked) {
-      if (cloudLiked.length) { state.liked = cloudLiked; changed = true; }
-    } else if (cloudLiked.length) {
-      const cloudKeys = new Set(cloudLiked.map(tkey));
-      const extra = state.liked.filter(x => !cloudKeys.has(tkey(x)));
-      if (cloudLiked.some(ref => !extra.length || !state.liked.some(x => tkey(x) === tkey(ref)))) { state.liked = cloudLiked.concat(extra); changed = true; }
-    }
-    if (changed) { persistState(); updateBadges(); }
-    if (state.view === 'liked') renderMain();
-  } catch (e) {}
+    const cloudLiked = arr.map(it => refOf(it));
+    const cloudKeys = new Set(cloudLiked.map(tkey));
+    const known = cloudKnownGet(codeAtStart);
+    let removedCount = 0;
+    // 上一次同步时云端存在、现在云端没有的 = 另一台设备取消了红心，本机也要移除
+    const keptLiked = state.liked.filter(x => {
+      const k = tkey(x);
+      if (cloudKeys.has(k) || !known.has(k)) return true;
+      removedCount++; return false;
+    });
+    const localOnly = keptLiked.filter(x => !cloudKeys.has(tkey(x)));
+    // 合并而不是覆盖：云端已有的 + 本机已有但云端还没有的（稍后自动上传到当前同步码）
+    const merged = cloudLiked.concat(localOnly);
+    const changed = merged.length !== state.liked.length || merged.some((x, i) => tkey(x) !== tkey(state.liked[i] || {}));
+    if (changed) { state.liked = merged; persistState(); updateBadges(); }
+    // 已经完成上传的 key 会随 uploadLikeToCloud 加入 known；这里先记录云端当前的 key 集合
+    cloudKnownSet(codeAtStart, new Set(cloudKeys));
+    updateCloudSyncText('云端 ' + arr.length + ' 首' + (localOnly.length ? ' · 本机另有 ' + localOnly.length + ' 首待合并上传' : ' · 已与本机同步') + (removedCount ? ' · 已同步移除 ' + removedCount + ' 首' : ''));
+    if (state.view === 'liked') { if (changed) renderMain(); updateCloudSyncText(); }
+    if (localOnly.length) setTimeout(() => syncMissingLikesToCloud(false), 50);
+    return true;
+  } catch (e) {
+    updateCloudSyncText('读取云端喜欢失败：' + (e.message || e));
+    return false;
+  }
 }
-async function uploadLikeToCloud(track) {
+async function syncMissingLikesToCloud(force) {
+  if (state.cloudSyncing) return;
+  state.cloudSyncing = true;
+  try {
+    while (true) {
+      const missing = state.liked.filter(t => !state.cloudMap.has(tkey(t)) && (force || !state.cloudSyncTried.has(tkey(t))));
+      if (!missing.length) break;
+      const track = missing[0];
+      const key = tkey(track);
+      if (!force) state.cloudSyncTried.add(key);
+      updateCloudSyncText('正在把本机喜欢的「' + (track.song_name || '') + '」合并上传到云端…（还剩 ' + missing.length + ' 首）');
+      await uploadLikeToCloud(track, { silent: true });
+    }
+    const n = cloudUniqueCount();
+    updateCloudSyncText('已同步 · 云端 ' + n + ' 首' + (state.liked.length > n ? ' · 有 ' + (state.liked.length - n) + ' 首上传失败，稍后重试' : ' · 两端一致'));
+  } finally {
+    state.cloudSyncing = false;
+  }
+}
+async function uploadLikeToCloud(track, opts) {
+  const silent = !!(opts && opts.silent);
   const key = tkey(track);
-  if (state.cloudMap.has(key)) return;
+  if (state.cloudMap.has(key)) return true;
+  if (state.cloudUploading.has(key)) return false;
+  state.cloudUploading.add(key);
   try {
     let remote = track && track.token ? track : state.tokenCache.get(key);
     if (!remote || !remote.token) remote = await resolveTrack(track);
-    toast('正在把「' + remote.song_name + '」上传到云端…', 2500);
-    const r = await fetch('/api/cloud/like', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code: cloudCode(), token: remote.token, track: refOf(remote) }) });
+    if (!silent) toast('正在把「' + remote.song_name + '」上传到云端…', 2500);
+    const codeAtStart = cloudCode();
+    const r = await fetch('/api/cloud/like', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ code: codeAtStart, token: remote.token, track: refOf(remote) }) });
     if (!r.ok) {
       let msg = '';
       try { const j = await r.json(); msg = j.message || j.error || ''; } catch (e) {}
       throw new Error(msg || ('HTTP ' + r.status));
     }
     const item = await r.json();
-    state.cloudMap.set(key, item);
-    toast('「' + remote.song_name + '」已上传到云端，下次直接在线播放', 3200);
-    if (state.view === 'liked') renderMain();
+    if (codeAtStart !== cloudCode()) return false;
+    state.cloudMap.set(key, item); state.cloudMap.set(tkey(refOf(item)), item);
+    const known = cloudKnownGet(codeAtStart); known.add(key); known.add(tkey(refOf(item))); cloudKnownSet(codeAtStart, known);
+    if (!isLiked(track)) { await removeLikeFromCloud(track); return false; }
+    if (!silent) toast('「' + remote.song_name + '」已上传到云端，下次直接在线播放', 3200);
+    if (state.view === 'liked') { if (!silent) renderMain(); updateCloudSyncText(); }
+    return true;
   } catch (e) {
-    toast('已喜欢，但上传云端失败：' + (e.message || e), 3600);
+    if (!silent) toast('已喜欢，但上传云端失败：' + (e.message || e), 3600);
+    else updateCloudSyncText('「' + (track.song_name || '') + '」合并上传失败：' + (e.message || e));
+    return false;
+  } finally {
+    state.cloudUploading.delete(key);
   }
 }
 async function removeLikeFromCloud(track) {
@@ -653,8 +723,10 @@ async function removeLikeFromCloud(track) {
   const item = state.cloudMap.get(key);
   if (!item) return;
   state.cloudMap.delete(key);
+  state.cloudMap.delete(tkey(refOf(item)));
+  const known = cloudKnownGet(cloudCode()); known.delete(key); known.delete(tkey(refOf(item))); cloudKnownSet(cloudCode(), known);
   try { await fetch('/api/cloud/' + encodeURIComponent(cloudCode()) + '/like/' + encodeURIComponent(item.id), { method: 'DELETE' }); } catch (e) {}
-  if (state.view === 'liked') renderMain();
+  if (state.view === 'liked') { renderMain(); updateCloudSyncText(); }
 }
 async function copyCloudCode() {
   const t = cloudCode();
@@ -671,11 +743,13 @@ async function saveCloudCodeFromInput() {
   if (!/^[A-Za-z0-9_-]{8,64}$/.test(code)) { toast('同步码格式不对（应为 8–64 位字母/数字/_/-）'); return; }
   if (code === cloudCode()) { toast('已经在使用这个同步码'); return; }
   state.cloudCode = code; LS.set('xz_cloud_code', code); state.cloudMap = new Map(); inp.value = '';
+  state.cloudSyncTried = new Set();
   toast('正在同步云端喜欢…', 2200);
-  await loadCloudLibrary(true);
-  const syncedCount = new Set(Array.from(state.cloudMap.values()).map(it => it.id || it.key)).size;
-  toast(syncedCount ? ('已同步，云端喜欢 ' + syncedCount + ' 首') : '该同步码云端暂无喜欢歌曲，已保留当前喜欢列表', 3000);
+  const ok = await loadCloudLibrary(true);
+  const syncedCount = cloudUniqueCount();
+  if (ok) toast('同步码已生效：云端 ' + syncedCount + ' 首' + (state.liked.length > syncedCount ? '，本机另有 ' + (state.liked.length - syncedCount) + ' 首正在合并上传…' : '，与本机喜欢已合并'), 3200);
   updateBadges(); renderMain();
+  updateCloudSyncText();
 }
 function playCloud(item) {
   state.retried = false;
@@ -1435,6 +1509,17 @@ async function init() {
   }
   updateBadges(); renderNav(); renderMain(); updatePlayUI();
   cloudCode(); loadCloudLibrary();
+  // 切回 App / 窗口重新聚焦 / 每 30 秒自动拉取一次云端喜欢，另一端新增或取消红心会自动合并
+  let lastCloudRefresh = 0;
+  const refreshCloud = () => {
+    if (document.hidden) return;
+    if (Date.now() - lastCloudRefresh < 2500) return;
+    lastCloudRefresh = Date.now();
+    loadCloudLibrary(false);
+  };
+  document.addEventListener('visibilitychange', refreshCloud);
+  window.addEventListener('focus', refreshCloud);
+  setInterval(refreshCloud, 30000);
   loadLocalTracks();
 }
 init();
