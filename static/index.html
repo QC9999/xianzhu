@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#0b0b0e">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<title>弦柱 · 听见好音乐</title>
+<link rel="icon" href="/static/favicon.ico">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div id="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-logo" aria-hidden="true">
+        <svg viewBox="0 0 48 48"><rect width="48" height="48" rx="13" fill="url(#xg)"/><defs><linearGradient id="xg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ff4d5a"/><stop offset="1" stop-color="#c9182b"/></linearGradient></defs><g fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round"><path d="M13 15v18M24 11v26M35 15v18"/></g><circle cx="24" cy="37.5" r="2.6" fill="#fff"/></svg>
+      </div>
+      <div class="brand-text"><h1>弦柱</h1><p>XIANZHU MUSIC</p></div>
+    </div>
+    <nav class="side-nav" id="sideNav">
+      <div class="nav-group-title">探索</div>
+      <button class="nav-item" data-view="discover"><span class="nav-ico">◎</span><span>发现音乐</span></button>
+      <button class="nav-item" data-view="results"><span class="nav-ico">⌕</span><span>搜索结果</span></button>
+      <div class="nav-group-title">我的音乐</div>
+      <button class="nav-item" data-view="liked"><span class="nav-ico">♥</span><span>我的喜欢</span><span class="nav-badge" id="badgeLiked"></span></button>
+      <button class="nav-item" data-view="playlists"><span class="nav-ico">☰</span><span>我的歌单</span><span class="nav-badge" id="badgePlaylists"></span></button>
+      <button class="nav-item" data-view="recent"><span class="nav-ico">◷</span><span>最近播放</span></button>
+      <button class="nav-item" data-view="local"><span class="nav-ico">⇩</span><span>本地音乐</span><span class="nav-badge" id="badgeLocal"></span></button>
+    </nav>
+    <div class="side-foot"><span class="dot" id="serverDot"></span><span id="serverText">musicdl 驱动</span></div>
+  </aside>
+
+  <div class="main">
+    <header class="topbar">
+      <div class="mobile-brand"><span class="mb-logo">柱</span><b>弦柱</b></div>
+      <form class="search-box" id="searchForm" autocomplete="off">
+        <svg viewBox="0 0 24 24" class="s-ico"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2"/><path d="M20 20l-3.6-3.6" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+        <input id="searchInput" type="search" placeholder="搜索歌曲、歌手、专辑…" autocomplete="off" spellcheck="false" enterkeyhint="search">
+        <button type="submit" id="searchBtn">搜索</button>
+      </form>
+      <div class="top-note" id="topNote">免费听歌 · 曲库来自公开网络</div>
+    </header>
+    <nav class="mobile-tabs" id="mobileTabs">
+      <button class="nav-item" data-view="discover">发现</button>
+      <button class="nav-item" data-view="liked">喜欢</button>
+      <button class="nav-item" data-view="playlists">歌单</button>
+      <button class="nav-item" data-view="recent">最近</button>
+      <button class="nav-item" data-view="local">本地</button>
+    </nav>
+    <main class="content" id="content"></main>
+  </div>
+
+  <footer class="player" id="player" data-empty="true">
+    <div class="progress-line">
+      <span class="time" id="curTime">0:00</span>
+      <input type="range" id="seek" min="0" max="1000" step="1" value="0" aria-label="播放进度">
+      <span class="time" id="durTime">0:00</span>
+    </div>
+    <div class="player-inner">
+      <div class="np-left">
+        <button class="disc" id="discBtn" title="打开歌词 / 正在播放">
+          <span class="disc-ring"><img id="npCover" alt="" hidden><span class="np-fallback" id="npFallback">柱</span></span>
+        </button>
+        <div class="np-meta">
+          <div class="np-title" id="npTitle">未在播放</div>
+          <div class="np-sub"><span class="np-artist" id="npArtist">选一首歌开始</span><span class="np-src" id="npSrc"></span></div>
+        </div>
+        <button class="icon-btn np-like" id="npLike" title="喜欢">♡</button>
+      </div>
+      <div class="np-center">
+        <div class="controls">
+          <button class="icon-btn" id="modeBtn" title="播放模式：列表循环">↻</button>
+          <button class="icon-btn" id="prevBtn" title="上一首" aria-label="上一首"><svg viewBox="0 0 24 24"><rect x="5" y="6" width="2.4" height="12" rx="1"/><path d="M19 6.8v10.4a.9.9 0 0 1-1.4.75L9.8 12.75a.9.9 0 0 1 0-1.5l7.8-5.2A.9.9 0 0 1 19 6.8z"/></svg></button>
+          <button class="play-btn" id="playBtn" title="播放 / 暂停" aria-label="播放"><svg class="ic-play" viewBox="0 0 24 24"><path d="M8 5.14v13.72a1 1 0 0 0 1.5.86l11-6.86a1 1 0 0 0 0-1.72l-11-6.86A1 1 0 0 0 8 5.14z"/></svg><svg class="ic-pause" viewBox="0 0 24 24" hidden><rect x="6" y="5" width="4.2" height="14" rx="1.2"/><rect x="13.8" y="5" width="4.2" height="14" rx="1.2"/></svg></button>
+          <button class="icon-btn" id="nextBtn" title="下一首" aria-label="下一首"><svg viewBox="0 0 24 24"><rect x="16.6" y="6" width="2.4" height="12" rx="1"/><path d="M5 6.8v10.4a.9.9 0 0 0 1.4.75l7.8-5.2a.9.9 0 0 0 0-1.5L6.4 6.05A.9.9 0 0 0 5 6.8z"/></svg></button>
+          <button class="icon-btn" id="queueBtn" title="播放列表">☰</button>
+        </div>
+      </div>
+      <div class="np-right">
+        <button class="pill-btn" id="lyricsBtn" title="歌词">词</button>
+        <button class="icon-btn" id="dlBtn" title="下载到本地音乐库"><svg viewBox="0 0 24 24"><path d="M12 3a1 1 0 0 1 1 1v9.6l3.3-3.3a1 1 0 0 1 1.4 1.4l-5 5a1 1 0 0 1-1.4 0l-5-5a1 1 0 1 1 1.4-1.4L11 13.6V4a1 1 0 0 1 1-1zm-7 15a1 1 0 0 1 1 1v1h12v-1a1 1 0 1 1 2 0v2a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-2a1 1 0 0 1 1-1z"/></svg></button>
+        <div class="volume"><span>🔊</span><input type="range" id="volume" min="0" max="100" value="100" aria-label="音量"></div>
+      </div>
+    </div>
+  </footer>
+
+  <!-- 歌词 / 正在播放 全屏面板 -->
+  <section class="lyrics-panel" id="lyricsPanel" hidden>
+    <div class="lyrics-bg" id="lyricsBg"></div>
+    <button class="panel-close" id="lyricsClose" aria-label="收起">⌄</button>
+    <div class="lyrics-layout">
+      <div class="lyrics-now">
+        <div class="disc big"><span class="disc-ring"><img id="lyCover" alt="" hidden><span class="np-fallback">柱</span></span></div>
+        <h2 id="lyTitle">未在播放</h2>
+        <p id="lyArtist"></p>
+        <div class="ly-progress"><span id="lyCur">0:00</span><input type="range" id="lySeek" min="0" max="1000" value="0"><span id="lyDur">0:00</span></div>
+        <div class="ly-controls">
+          <button class="icon-btn" id="lyPrev">⏮</button>
+          <button class="play-btn" id="lyPlay">▶</button>
+          <button class="icon-btn" id="lyNext">⏭</button>
+        </div>
+      </div>
+      <div class="lyrics-scroll" id="lyricsScroll"><div class="ly-empty">暂无歌词</div></div>
+    </div>
+  </section>
+
+  <!-- 播放队列抽屉 -->
+  <aside class="queue-drawer" id="queueDrawer" hidden>
+    <div class="drawer-head"><b>播放列表</b><span id="queueCount"></span><button class="icon-btn" id="queueClose">✕</button></div>
+    <div class="drawer-list" id="queueList"></div>
+  </aside>
+
+  <!-- 添加到歌单弹窗 -->
+  <div class="modal" id="playlistModal" hidden>
+    <div class="modal-card">
+      <button class="modal-x" id="pmClose">✕</button>
+      <h3>添加到歌单</h3>
+      <p class="pm-sub" id="pmTrack"></p>
+      <div class="pm-list" id="pmList"></div>
+      <div class="pm-new">
+        <input id="pmNewName" type="text" maxlength="20" placeholder="新建歌单名称，例如：通勤路上">
+        <button id="pmCreate" class="red-btn">新建并添加</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 通用确认/提示弹窗 -->
+  <div class="modal center" id="confirmModal" hidden>
+    <div class="modal-card small-card">
+      <h3 id="cmTitle">提示</h3>
+      <p class="pm-sub" id="cmText"></p>
+      <div class="cm-actions"><button class="ghost-btn" id="cmCancel">取消</button><button class="red-btn" id="cmOk">确定</button></div>
+    </div>
+  </div>
+
+  <div id="toast" role="status"></div>
+  <audio id="audio" preload="metadata"></audio>
+</div>
+<script src="/static/app.js"></script>
+</body>
+</html>
