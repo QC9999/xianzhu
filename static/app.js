@@ -8,12 +8,13 @@ const audio = $('#audio');
 const content = $('#content');
 
 const SOURCES_FALLBACK = [
+  { id: 'KugouMusicClient', label: '酷狗音乐', short: 'Kugou', default: true },
+  { id: 'NeteaseMusicClient', label: '网易云音乐', short: 'Netease', default: true },
+  { id: 'QQMusicClient', label: 'QQ音乐', short: 'QQ', default: true },
   { id: 'KuwoMusicClient', label: '酷我音乐', short: 'Kuwo', default: true },
   { id: 'MituMusicClient', label: '米兔音乐', short: 'Mitu', default: true },
-  { id: 'JBSouMusicClient', label: '综合曲库', short: 'JBSou', default: true },
-  { id: 'BodianMusicClient', label: '波点音乐', short: 'Bodian', default: false },
-  { id: 'NeteaseMusicClient', label: '网易云音乐', short: 'Netease', default: true },
-  { id: 'QQMusicClient', label: 'QQ音乐', short: 'QQ', default: true }
+  { id: 'JBSouMusicClient', label: '综合曲库', short: 'JBSou', default: false },
+  { id: 'BodianMusicClient', label: '波点音乐', short: 'Bodian', default: false }
 ];
 const HOT = ['周杰伦 晴天', '林俊杰 江南', '邓紫棋 泡沫', '陈奕迅 十年', '稻香', '光年之外', '孤勇者', '起风了', '郭顶 水星记', '五月天 倔强'];
 const MODE_TEXT = { loop: '列表循环', one: '单曲循环', shuffle: '随机播放' };
