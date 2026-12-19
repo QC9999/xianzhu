@@ -377,3 +377,23 @@ input[type=range]::-moz-range-thumb{width:12px;height:12px;border:0;border-radiu
   .sleep-preset{font-size:12px}
   .sleep-hint{display:none}
 }
+
+/* ---------------- 云端同步码 ---------------- */
+.cloud-sync{margin:0 0 18px;padding:14px 16px;border-radius:14px;background:linear-gradient(135deg,rgba(255,59,78,.10),rgba(255,255,255,.03));border:1px solid rgba(255,59,78,.22);display:flex;flex-direction:column;gap:10px}
+.cs-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.cs-label{font-size:12.5px;color:var(--muted);flex:none}
+.cs-code{flex:1;min-width:0;font-family:ui-monospace,Consolas,monospace;font-size:13px;letter-spacing:.4px;color:#ffd7dc;background:rgba(0,0,0,.28);border:1px solid rgba(255,255,255,.08);border-radius:9px;padding:8px 11px;overflow-x:auto;white-space:nowrap;user-select:all}
+.cs-btn{height:34px;padding:0 14px;border-radius:17px;background:rgba(255,255,255,.08);border:1px solid var(--line);color:#e6e6ee;font-size:12.5px;flex:none}
+.cs-btn:hover{background:rgba(255,59,78,.22);border-color:rgba(255,59,78,.5);color:#fff}
+.cs-input-row{flex-wrap:nowrap}
+.cs-input-row input{flex:1;min-width:0;height:38px;padding:0 12px;border-radius:10px;background:rgba(255,255,255,.06);border:1px solid var(--line);color:#fff;font-size:13px}
+.cs-input-row input:focus{border-color:rgba(255,59,78,.55)}
+.cs-save-btn{height:38px;padding:0 16px;border-radius:10px;font-size:13px;flex:none}
+.cs-hint{font-size:12px;color:var(--dim);line-height:1.55}
+@media (max-width:560px){
+  .cloud-sync{padding:12px}
+  .cs-code{font-size:11.5px;padding:7px 9px}
+  .cs-input-row{flex-wrap:wrap}
+  .cs-input-row input{flex:1 1 100%}
+  .cs-save-btn{width:100%;justify-content:center}
+}
