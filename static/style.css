@@ -350,3 +350,30 @@ input[type=range]::-moz-range-thumb{width:12px;height:12px;border:0;border-radiu
   .tr-acts .act-btn.act-dl{display:none}
   .np-meta{max-width:42vw}
 }
+
+/* ---------------- 定时关闭 ---------------- */
+.sleep-btn{width:auto!important;min-width:44px;padding:0 9px;border-radius:15px;display:inline-flex;align-items:center;justify-content:center;gap:5px;background:rgba(255,255,255,.045);border:1px solid var(--line);font-size:12px;color:#d2d2dd;font-weight:600;white-space:nowrap}
+.sleep-btn:hover{background:rgba(255,255,255,.09);color:#fff}
+.sleep-btn.on{background:var(--red-soft);border-color:rgba(255,59,78,.55);color:#ffd7dc}
+.sleep-btn svg{width:15px;height:15px;fill:currentColor;flex:none}
+.sleep-btn #sleepLabel{line-height:1;font-variant-numeric:tabular-nums}
+.sleep-card{width:min(440px,100%)}
+.sleep-state{margin:0 0 16px;color:var(--muted);font-size:13px;min-height:20px;line-height:1.5}
+.sleep-presets{display:grid;grid-template-columns:repeat(3,1fr);gap:9px;margin-bottom:12px}
+.sleep-preset{height:42px;border-radius:12px;background:rgba(255,255,255,.055);border:1px solid var(--line);color:#ddd;font-size:13px;transition:all .14s}
+.sleep-preset:hover,.sleep-preset.on{background:var(--red-soft);border-color:rgba(255,59,78,.55);color:#fff}
+.sleep-song-end{width:100%;height:44px;border-radius:12px;background:rgba(255,59,78,.12);border:1px solid rgba(255,59,78,.35);color:#ffd7dc;font-size:13.5px;margin-bottom:13px;display:flex;align-items:center;justify-content:center;gap:6px;transition:all .14s}
+.sleep-song-end:hover,.sleep-song-end.on{background:rgba(255,59,78,.28);border-color:var(--red);color:#fff}
+.sleep-custom{display:flex;gap:8px;margin-bottom:14px}
+.sleep-custom input{flex:1;height:40px;padding:0 13px;border-radius:12px;background:rgba(255,255,255,.06);border:1px solid var(--line);font-size:13.5px;color:#fff;min-width:0}
+.sleep-custom input:focus{border-color:rgba(255,59,78,.55)}
+.sleep-custom .red-btn{height:40px;border-radius:12px;padding:0 18px}
+.sleep-foot{display:flex;justify-content:space-between;align-items:center;gap:10px}
+.sleep-hint{font-size:12px;color:var(--dim)}
+.sleep-foot .ghost-btn{height:34px;padding:0 14px;font-size:12.5px;border-radius:17px}
+.sleep-foot .ghost-btn:disabled{opacity:.38;cursor:default}
+@media (max-width:380px){
+  .sleep-presets{gap:7px}
+  .sleep-preset{font-size:12px}
+  .sleep-hint{display:none}
+}
