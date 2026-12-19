@@ -10,11 +10,10 @@ const content = $('#content');
 const SOURCES_FALLBACK = [
   { id: 'KuwoMusicClient', label: '酷我音乐', short: 'Kuwo', default: true },
   { id: 'MituMusicClient', label: '米兔音乐', short: 'Mitu', default: true },
-  { id: 'JBSouMusicClient', label: '煎饼搜', short: 'JBSou', default: true },
+  { id: 'JBSouMusicClient', label: '综合曲库', short: 'JBSou', default: true },
   { id: 'BodianMusicClient', label: '波点音乐', short: 'Bodian', default: false },
-  { id: 'NeteaseMusicClient', label: '网易云音乐', short: 'Netease', default: false },
-  { id: 'QQMusicClient', label: 'QQ音乐', short: 'QQ', default: false },
-  { id: 'KugouMusicClient', label: '酷狗音乐', short: 'Kugou', default: false }
+  { id: 'NeteaseMusicClient', label: '网易云音乐', short: 'Netease', default: true },
+  { id: 'QQMusicClient', label: 'QQ音乐', short: 'QQ', default: true }
 ];
 const HOT = ['周杰伦 晴天', '林俊杰 江南', '邓紫棋 泡沫', '陈奕迅 十年', '稻香', '光年之外', '孤勇者', '起风了', '郭顶 水星记', '五月天 倔强'];
 const MODE_TEXT = { loop: '列表循环', one: '单曲循环', shuffle: '随机播放' };
@@ -76,11 +75,12 @@ function fmtSize(n) {
   return Math.round(n / 1024) + ' KB';
 }
 function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
-function tkey(t) { return [t.source || t.source_key || '', t.song_name || '', t.singers || '', t.album || ''].join('|'); }
+function tkey(t) { return [t.source || t.source_key || '', t.root_source || '', t.song_name || '', t.singers || '', t.album || ''].join('|'); }
 function refOf(t) {
   return {
     song_name: t.song_name || '未知曲目', singers: t.singers || '未知艺人', album: t.album || '',
     source: t.source || t.source_key || 'MiguMusicClient', source_label: t.source_label || '',
+    root_source: t.root_source || '', provider_label: t.provider_label || '',
     ext: t.ext || '', duration: t.duration || '', duration_s: t.duration_s || null, lossless: !!t.lossless
   };
 }
@@ -465,7 +465,7 @@ async function resolveTrack(ref) {
   const key = tkey(ref);
   const cached = state.tokenCache.get(key);
   if (cached && cached.token) return cached;
-  const qs = new URLSearchParams({ name: ref.song_name || '', singers: ref.singers || '', source: ref.source || 'MiguMusicClient' });
+  const qs = new URLSearchParams({ name: ref.song_name || '', singers: ref.singers || '', source: ref.source || 'MiguMusicClient', root: ref.root_source || '' });
   const resp = await fetch('/api/resolve?' + qs.toString(), { cache: 'no-store' });
   if (!resp.ok) {
     let msg = '没有找到可播放的音源';
