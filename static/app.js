@@ -345,7 +345,7 @@ function updateResultsUI() {
 function renderLiked() {
   state.viewItems = state.liked.map(t => ({ kind: 'ref', track: t }));
   setContent(
-    '<div class="page-head"><h2>♥ 我的喜欢</h2><div class="desc">' + (state.liked.length ? state.liked.length + ' 首歌曲' : '还没有喜欢的歌曲') + '</div>' +
+    '<div class="page-head"><h2>♥ 我的喜欢</h2><div class="desc">' + (state.liked.length ? state.liked.length + ' 首歌曲 · 已自动缓存到本机，下次打开直接播放' : '点亮红心，喜欢的歌会自动缓存到本机，下次打开直接播放') + '</div>' +
     '<div class="page-actions">' + (state.liked.length ? '<button class="red-btn" data-action="play-all-list">▶ 播放全部</button>' : '') + '</div></div>' +
     (state.liked.length
       ? listHeadHTML() + '<div class="track-list">' + state.viewItems.map((it, i) => rowHTML(it.track, i, 'ref', { downloaded: localExists(it.track) })).join('') + '</div>'
@@ -580,18 +580,34 @@ function playRemote(track) {
   updatePlayUI(); refreshRowMeta();
   if (state.view === 'liked' || state.view === 'recent' || state.view === 'playlist') renderMain();
 }
+function applyLocalLyrics(item) {
+  const scroll = $('#lyricsScroll');
+  const text = item && item.lyric;
+  state.lyricFor = item && text ? 'local:' + item.id : null;
+  state.lyrics = text ? parseLrc(text) : [];
+  state.lyricIndex = -1;
+  if (!scroll) return;
+  if (!state.lyrics.length) { scroll.innerHTML = '<div class="ly-empty">本地音乐暂无歌词</div>'; return; }
+  scroll.innerHTML = state.lyrics.map((l, i) => '<div class="ly-line" data-i="' + i + '">' + esc(l.text) + '</div>').join('');
+  syncLyrics(true);
+}
 function playLocal(item) {
   state.retried = false;
   state.current = { kind: 'local', meta: refOf(item.meta), track: item };
   state.lyricFor = null; state.lyrics = []; state.lyricIndex = -1;
   audio.src = localUrl(item);
   audio.load();
-  loadLyrics(null);
+  if (item.lyric) applyLocalLyrics(item); else loadLyrics(null);
   audio.play().catch(err => { if (err && err.name !== 'AbortError') toast('播放失败：' + (err.message || err)); });
   updatePlayUI(); refreshRowMeta();
   if (state.view === 'local') renderMain();
 }
 async function playRef(ref) {
+  // 如果这首歌已经缓存到本机（例如"喜欢"时自动缓存），直接本地播放，不再向后端找源
+  const refKey = tkey(ref);
+  if (!state.localTracks.length && !state.db) { try { await loadLocalTracks(); } catch (e) {} }
+  const cachedLocal = state.localTracks.find(x => tkey(x.meta) === refKey);
+  if (cachedLocal) { playLocal(cachedLocal); return; }
   // 解析中状态
   state.current = { kind: 'remote', meta: refOf(ref), track: { token: '' } };
   state.lyrics = []; state.lyricIndex = -1; loadLyrics(null);
@@ -810,7 +826,12 @@ function toggleLike(track) {
   if (!track) return;
   const key = tkey(track);
   if (isLiked(track)) { state.liked = state.liked.filter(x => tkey(x) !== key); toast('已取消喜欢'); }
-  else { state.liked.unshift(refOf(track)); toast('已添加到「我的喜欢」'); }
+  else {
+    state.liked.unshift(refOf(track));
+    toast('已添加到「我的喜欢」，正在缓存到本机…');
+    // 喜欢即缓存整首音频到本机 IndexedDB：以后打开 App 直接本地播放，无需重新找源
+    cacheLikedTrack(track);
+  }
   persistState(); updateBadges(); updateNowPlaying();
   if (state.view === 'liked') { renderMain(); }
   else $$('#content .track-row').forEach(row => {
@@ -819,6 +840,48 @@ function toggleLike(track) {
     if (tkey(meta) !== key) return;
     const btn = row.querySelector('[data-act="like"]'); if (btn) { const l = isLiked(meta); btn.classList.toggle('liked', l); btn.textContent = l ? '♥' : '♡'; btn.title = l ? '取消喜欢' : '喜欢'; }
   });
+}
+
+async function cacheLikedTrack(track) {
+  const key = tkey(track);
+  if (localExists(track) || state.downloading.has(key)) return;
+  state.downloading.add(key);
+  try {
+    const cached = state.tokenCache.get(key);
+    const remote = (track && track.token) ? track : ((cached && cached.token) ? cached : await resolveTrack(track));
+    if (!isLiked(track)) return;
+    const resp = await fetch('/api/stream/' + encodeURIComponent(remote.token));
+    if (!resp.ok || !resp.body) throw new Error('音频源暂时不可用');
+    const reader = resp.body.getReader();
+    const chunks = [];
+    while (true) { const { done, value } = await reader.read(); if (done) break; chunks.push(value); }
+    if (!chunks.length) throw new Error('缓存内容为空');
+    if (!isLiked(track)) return;
+    const mime = { mp3: 'audio/mpeg', flac: 'audio/flac', wav: 'audio/wav', m4a: 'audio/mp4', aac: 'audio/aac', ogg: 'audio/ogg', opus: 'audio/ogg' }[remote.ext] || 'application/octet-stream';
+    const blob = new Blob(chunks, { type: mime });
+    let coverData = '';
+    try {
+      const cr = await fetch('/api/cover/' + encodeURIComponent(remote.token));
+      if (cr.ok) { const cb = await cr.blob(); coverData = await new Promise(res => { const fr = new FileReader(); fr.onload = () => res(fr.result); fr.onerror = () => res(''); fr.readAsDataURL(cb); }); }
+    } catch (e) {}
+    let lyric = '';
+    try {
+      const lr = await fetch('/api/lyric/' + encodeURIComponent(remote.token));
+      if (lr.ok) { const lj = await lr.json(); lyric = lj.lyric || ''; }
+    } catch (e) {}
+    if (!isLiked(track)) return;
+    if (!state.db) { try { await loadLocalTracks(); } catch (e) {} }
+    const meta = refOf(remote);
+    const existing = state.localTracks.find(x => tkey(x.meta) === key);
+    const itemLocal = { id: existing ? existing.id : 'local-' + uid(), meta: meta, blob: blob, size: blob.size, saved_at: Date.now(), cover_data: coverData || (existing && existing.cover_data) || '', lyric: lyric || (existing && existing.lyric) || '', liked_cache: true };
+    await putLocalTrack(itemLocal);
+    toast('「' + remote.song_name + '」已缓存到本机，下次打开直接播放', 3200);
+    if (state.view === 'local' || state.view === 'liked') renderMain();
+  } catch (e) {
+    toast('已喜欢，但缓存到本机失败：' + (e.message || e), 3600);
+  } finally {
+    state.downloading.delete(key);
+  }
 }
 function openPlaylistModal(track) {
   state.pmTrack = refOf(track);
@@ -892,9 +955,14 @@ async function downloadTrack(item, btn) {
       const cr = await fetch('/api/cover/' + encodeURIComponent(remote.token));
       if (cr.ok) { const cb = await cr.blob(); coverData = await new Promise(res => { const fr = new FileReader(); fr.onload = () => res(fr.result); fr.onerror = () => res(''); fr.readAsDataURL(cb); }); }
     } catch (e) {}
+    let lyric = '';
+    try {
+      const lr = await fetch('/api/lyric/' + encodeURIComponent(remote.token));
+      if (lr.ok) { const lj = await lr.json(); lyric = lj.lyric || ''; }
+    } catch (e) {}
     const meta = refOf(remote);
     const existing = state.localTracks.find(x => tkey(x.meta) === key);
-    const itemLocal = { id: existing ? existing.id : 'local-' + uid(), meta: meta, blob: blob, size: blob.size, saved_at: Date.now(), cover_data: coverData || (existing && existing.cover_data) || '' };
+    const itemLocal = { id: existing ? existing.id : 'local-' + uid(), meta: meta, blob: blob, size: blob.size, saved_at: Date.now(), cover_data: coverData || (existing && existing.cover_data) || '', lyric: lyric || (existing && existing.lyric) || '' };
     await putLocalTrack(itemLocal);
     toast('「' + remote.song_name + '」已保存到本地音乐库');
     if (state.view === 'local') renderMain();
