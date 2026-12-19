@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+shots/
+build/
+dist/
+*.apk
+*.exe
+musicdl_outputs/
+.secrets/
