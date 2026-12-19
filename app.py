@@ -25,7 +25,7 @@ from musicdl import musicdl
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(HERE, 'static')
 
-APP_VERSION = '1.0.3'
+APP_VERSION = '1.0.4'
 
 # ---------------------------------------------------------------------------
 # 配置
@@ -33,17 +33,22 @@ APP_VERSION = '1.0.3'
 SUPPORTED_SOURCES = {
     'KuwoMusicClient':     {'label': '酷我音乐', 'short': 'Kuwo',     'default': True},
     'MituMusicClient':     {'label': '米兔音乐', 'short': 'Mitu',     'default': True},
-    'JBSouMusicClient':    {'label': '煎饼搜',   'short': 'JBSou',    'default': True},
+    'JBSouMusicClient':    {'label': '综合曲库', 'short': 'JBSou',    'default': True},
     'BodianMusicClient':   {'label': '波点音乐', 'short': 'Bodian',   'default': False},
-    'NeteaseMusicClient':  {'label': '网易云音乐', 'short': 'Netease', 'default': False},
-    'QQMusicClient':       {'label': 'QQ音乐',   'short': 'QQ',       'default': False},
-    'KugouMusicClient':    {'label': '酷狗音乐', 'short': 'Kugou',    'default': False},
+    'NeteaseMusicClient':  {'label': '网易云音乐', 'short': 'Netease', 'default': True},
+    'QQMusicClient':       {'label': 'QQ音乐',   'short': 'QQ',       'default': True},
 }
 SOURCE_ORDER = ['KuwoMusicClient', 'MituMusicClient', 'JBSouMusicClient', 'BodianMusicClient',
-                'NeteaseMusicClient', 'QQMusicClient', 'KugouMusicClient']
+                'NeteaseMusicClient', 'QQMusicClient']
+
+# 综合曲库（煎饼搜）返回的结果会带上上游平台标识（root_source）
+ROOT_PLATFORM_LABELS = {
+    'netease': '网易云音乐', 'qq': 'QQ音乐', 'kugou': '酷狗音乐', 'kuwo': '酷我音乐',
+    'migu': '咪咕音乐', 'qianqian': '千千音乐',
+}
 
 SEARCH_SIZE_PER_SOURCE = int(os.environ.get('SEARCH_SIZE_PER_SOURCE', '4'))
-PER_SOURCE_TIMEOUT = float(os.environ.get('PER_SOURCE_TIMEOUT', '22'))
+PER_SOURCE_TIMEOUT = float(os.environ.get('PER_SOURCE_TIMEOUT', '26'))
 RESULT_EXT_TO_MIME = {
     'mp3': 'audio/mpeg', 'flac': 'audio/flac', 'wav': 'audio/wav',
     'm4a': 'audio/mp4', 'aac': 'audio/aac', 'ape': 'audio/x-ape', 'ogg': 'audio/ogg',
@@ -62,8 +67,11 @@ class ClientManager:
         self._mc = None
 
     def _build(self):
-        cfg = {s: {'search_size_per_source': SEARCH_SIZE_PER_SOURCE, 'disable_print': True}
-               for s in SUPPORTED_SOURCES}
+        cfg = {}
+        for s in SUPPORTED_SOURCES:
+            # 网易云单个结果解析很慢（约 19 秒/首），只取 1 首，避免超出单源超时
+            size = int(os.environ.get('NETEASE_SEARCH_SIZE', '1')) if s == 'NeteaseMusicClient' else SEARCH_SIZE_PER_SOURCE
+            cfg[s] = {'search_size_per_source': size, 'disable_print': True}
         return musicdl.MusicClient(music_sources=list(SUPPORTED_SOURCES.keys()),
                                    init_music_clients_cfg=cfg)
 
@@ -139,12 +147,19 @@ def _track_payload(song_info, token):
         duration_s = int(duration_s) if duration_s not in (None, '') else None
     except Exception:
         duration_s = None
+    root = _plain(getattr(song_info, 'root_source', '')).lower()
+    client_label = SUPPORTED_SOURCES.get(source, {}).get('label', source)
+    # 综合曲库(JBSou)聚合了网易云/QQ/酷狗/酷我，用上游平台名展示，用户看到的就是真实来源
+    display_label = ROOT_PLATFORM_LABELS.get(root) or client_label
+    display_short = root or SUPPORTED_SOURCES.get(source, {}).get('short', source)
     return {
         'token': token,
         'source': source,
         'source_key': source,
-        'source_label': SUPPORTED_SOURCES.get(source, {}).get('label', source),
-        'source_short': SUPPORTED_SOURCES.get(source, {}).get('short', source),
+        'root_source': root,
+        'provider_label': client_label,
+        'source_label': display_label,
+        'source_short': display_short,
         'song_name': _plain(song_info.song_name) or '未知曲目',
         'singers': _plain(song_info.singers) or '未知艺人',
         'album': _plain(song_info.album),
@@ -443,6 +458,7 @@ def api_resolve():
     name = (request.args.get('name') or '').strip()
     singers = (request.args.get('singers') or '').strip()
     source = (request.args.get('source') or '').strip()
+    want_root = (request.args.get('root') or '').strip().lower()
     if not name:
         return jsonify({'error': 'missing name'}), 400
     if source not in SUPPORTED_SOURCES:
@@ -458,6 +474,9 @@ def api_resolve():
         best, best_score = None, -1
         for r in results:
             if not isinstance(getattr(r, 'download_url', None), str) or not str(r.download_url).startswith('http'):
+                continue
+            rroot = _plain(getattr(r, 'root_source', '')).lower()
+            if want_root and rroot and rroot != want_root:
                 continue
             rn, rs = _norm(getattr(r, 'song_name', '')), _norm(getattr(r, 'singers', ''))
             score = 0
