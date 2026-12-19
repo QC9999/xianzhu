@@ -25,7 +25,7 @@ from musicdl import musicdl
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(HERE, 'static')
 
-APP_VERSION = '1.0.5'
+APP_VERSION = '1.0.6'
 
 # ---------------------------------------------------------------------------
 # 配置
@@ -35,8 +35,8 @@ SUPPORTED_SOURCES = {
     'KugouMusicClient':    {'label': '酷狗音乐', 'short': 'Kugou',    'default': True, 'via': 'JBSouMusicClient', 'root': 'kugou'},
     'NeteaseMusicClient':  {'label': '网易云音乐', 'short': 'Netease', 'default': True},
     'QQMusicClient':       {'label': 'QQ音乐',   'short': 'QQ',       'default': True},
-    'KuwoMusicClient':     {'label': '酷我音乐', 'short': 'Kuwo',     'default': True},
-    'MituMusicClient':     {'label': '米兔音乐', 'short': 'Mitu',     'default': True},
+    'KuwoMusicClient':     {'label': '酷我音乐', 'short': 'Kuwo',     'default': False},
+    'MituMusicClient':     {'label': '米兔音乐', 'short': 'Mitu',     'default': False},
     'JBSouMusicClient':    {'label': '综合曲库', 'short': 'JBSou',    'default': False},
     'BodianMusicClient':   {'label': '波点音乐', 'short': 'Bodian',   'default': False},
 }
