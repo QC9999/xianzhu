@@ -27,7 +27,7 @@ from musicdl import musicdl
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(HERE, 'static')
 
-APP_VERSION = '1.3.2'
+APP_VERSION = '1.3.3'
 
 # ---------------------------------------------------------------------------
 # 配置
@@ -1131,7 +1131,8 @@ def api_app_version():
     m = _app_read_manifest().get(platform)
     if not m:
         return jsonify({'platform': platform, 'available': False}), 404
-    base = request.host_url.rstrip('/')
+    # 魔搭容器内部 request.host_url 是 VPC 内网域名，手机无法访问；固定返回公网应用地址
+    base = (os.environ.get('XZ_PUBLIC_BASE') or 'https://qc9999-xianzhu.ms.show').rstrip('/')
     out = dict(m)
     out['platform'] = platform
     out['available'] = True
