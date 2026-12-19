@@ -349,6 +349,11 @@ function renderLiked() {
   setContent(
     '<div class="page-head"><h2>♥ 我的喜欢</h2><div class="desc">' + (state.liked.length ? state.liked.length + ' 首歌曲 · 红心歌曲已上传云端，点开直接在线播放' : '点亮红心，喜欢的歌会上传到云端，下次打开直接在线播放') + '</div>' +
     '<div class="page-actions">' + (state.liked.length ? '<button class="red-btn" data-action="play-all-list">▶ 播放全部</button>' : '') + '</div></div>' +
+    '<div class="cloud-sync">' +
+      '<div class="cs-row"><span class="cs-label">我的云端同步码</span><code class="cs-code" id="cloudCodeText">' + esc(cloudCode()) + '</code><button class="cs-btn" id="cloudCopyBtn">复制</button></div>' +
+      '<div class="cs-row cs-input-row"><input id="cloudCodeInput" type="text" maxlength="64" placeholder="粘贴另一台设备的同步码，例如 xz4f9a..." autocomplete="off" spellcheck="false"><button class="red-btn cs-save-btn" id="cloudCodeSave">使用此同步码</button></div>' +
+      '<div class="cs-hint">电脑和手机填同一个同步码，就能共用「我的喜欢」里的云端歌曲；红心歌曲点开直接在线播放。</div>' +
+    '</div>' +
     (state.liked.length
       ? listHeadHTML() + '<div class="track-list">' + state.viewItems.map((it, i) => rowHTML(it.track, i, 'ref', { downloaded: localExists(it.track) || state.cloudMap.has(tkey(it.track)) })).join('') + '</div>'
       : '<div class="empty-state"><div class="big">♡</div><h3>还没有喜欢的歌曲</h3><p>在搜索或播放时点一下红心，喜欢的歌就会出现在这里。</p><button class="red-btn" data-goto="discover">去发现音乐</button></div>')
@@ -601,12 +606,24 @@ function cloudCode() {
 function cloudAudioUrl(item) {
   return '/api/cloud/' + encodeURIComponent(cloudCode()) + '/audio/' + encodeURIComponent(item.id);
 }
-async function loadCloudLibrary() {
+async function loadCloudLibrary(replaceLiked) {
   try {
     const r = await fetch('/api/cloud/' + encodeURIComponent(cloudCode()) + '/library', { cache: 'no-store' });
     if (!r.ok) return;
     const list = await r.json();
-    state.cloudMap = new Map((Array.isArray(list) ? list : []).map(it => [it.key, it]));
+    const cm = new Map();
+    (Array.isArray(list) ? list : []).forEach(it => { cm.set(it.key, it); cm.set(tkey(refOf(it)), it); });
+    state.cloudMap = cm;
+    const cloudLiked = (Array.isArray(list) ? list : []).map(it => refOf(it));
+    let changed = false;
+    if (replaceLiked) {
+      if (cloudLiked.length) { state.liked = cloudLiked; changed = true; }
+    } else if (cloudLiked.length) {
+      const cloudKeys = new Set(cloudLiked.map(tkey));
+      const extra = state.liked.filter(x => !cloudKeys.has(tkey(x)));
+      if (cloudLiked.some(ref => !extra.length || !state.liked.some(x => tkey(x) === tkey(ref)))) { state.liked = cloudLiked.concat(extra); changed = true; }
+    }
+    if (changed) { persistState(); updateBadges(); }
     if (state.view === 'liked') renderMain();
   } catch (e) {}
 }
@@ -638,6 +655,27 @@ async function removeLikeFromCloud(track) {
   state.cloudMap.delete(key);
   try { await fetch('/api/cloud/' + encodeURIComponent(cloudCode()) + '/like/' + encodeURIComponent(item.id), { method: 'DELETE' }); } catch (e) {}
   if (state.view === 'liked') renderMain();
+}
+async function copyCloudCode() {
+  const t = cloudCode();
+  try { await navigator.clipboard.writeText(t); toast('同步码已复制'); return; } catch (e) {}
+  try {
+    const ta = document.createElement('textarea'); ta.value = t; ta.style.position = 'fixed'; ta.style.opacity = '0';
+    document.body.appendChild(ta); ta.select(); const ok = document.execCommand('copy'); ta.remove();
+    toast(ok ? '同步码已复制' : '复制失败，请长按/手动选中同步码复制');
+  } catch (e) { toast('复制失败，请手动选中同步码复制'); }
+}
+async function saveCloudCodeFromInput() {
+  const inp = $('#cloudCodeInput'); if (!inp) return;
+  const code = String(inp.value || '').trim();
+  if (!/^[A-Za-z0-9_-]{8,64}$/.test(code)) { toast('同步码格式不对（应为 8–64 位字母/数字/_/-）'); return; }
+  if (code === cloudCode()) { toast('已经在使用这个同步码'); return; }
+  state.cloudCode = code; LS.set('xz_cloud_code', code); state.cloudMap = new Map(); inp.value = '';
+  toast('正在同步云端喜欢…', 2200);
+  await loadCloudLibrary(true);
+  const syncedCount = new Set(Array.from(state.cloudMap.values()).map(it => it.id || it.key)).size;
+  toast(syncedCount ? ('已同步，云端喜欢 ' + syncedCount + ' 首') : '该同步码云端暂无喜欢歌曲，已保留当前喜欢列表', 3000);
+  updateBadges(); renderMain();
 }
 function playCloud(item) {
   state.retried = false;
@@ -1209,6 +1247,14 @@ function bindEvents() {
   $('#lyricsClose').addEventListener('click', closeLyrics);
   $('#queueBtn').addEventListener('click', () => { if ($('#queueDrawer').hidden) openQueue(); else closeQueue(); });
   $('#queueClose').addEventListener('click', closeQueue);
+  // 云端同步码：复制 / 使用另一台设备的同步码
+  content.addEventListener('click', e => {
+    if (e.target.closest('#cloudCopyBtn')) { copyCloudCode(); return; }
+    if (e.target.closest('#cloudCodeSave')) { saveCloudCodeFromInput(); return; }
+  });
+  content.addEventListener('keydown', e => {
+    if (e.target && e.target.id === 'cloudCodeInput' && e.key === 'Enter') { e.preventDefault(); saveCloudCodeFromInput(); }
+  });
   // 定时关闭
   $('#sleepBtn').addEventListener('click', openSleepModal);
   $('#sleepClose').addEventListener('click', closeSleepModal);
