@@ -25,7 +25,7 @@ from musicdl import musicdl
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(HERE, 'static')
 
-APP_VERSION = '1.0.7'
+APP_VERSION = '1.0.8'
 
 # ---------------------------------------------------------------------------
 # 配置
@@ -51,6 +51,8 @@ ROOT_PLATFORM_LABELS = {
 
 SEARCH_SIZE_PER_SOURCE = int(os.environ.get('SEARCH_SIZE_PER_SOURCE', '8'))
 PER_SOURCE_TIMEOUT = float(os.environ.get('PER_SOURCE_TIMEOUT', '26'))
+# 酷狗虚拟源从聚合库逐条校验 8 个结果较慢，单独放宽它的等待时间（其它源仍是 26s）
+KUGOU_SOURCE_TIMEOUT = float(os.environ.get('KUGOU_SOURCE_TIMEOUT', '55'))
 RESULT_EXT_TO_MIME = {
     'mp3': 'audio/mpeg', 'flac': 'audio/flac', 'wav': 'audio/wav',
     'm4a': 'audio/mp4', 'aac': 'audio/aac', 'ape': 'audio/x-ape', 'ogg': 'audio/ogg',
@@ -215,7 +217,8 @@ def search_stream(keyword, sources):
                 t.start()
                 threads.append(t)
 
-            deadline = time.time() + PER_SOURCE_TIMEOUT
+            is_kugou = SUPPORTED_SOURCES.get(source, {}).get('root') == 'kugou'
+            deadline = time.time() + (KUGOU_SOURCE_TIMEOUT if is_kugou else PER_SOURCE_TIMEOUT)
             cursors = [0] * len(buckets)
             count = 0
             while True:
