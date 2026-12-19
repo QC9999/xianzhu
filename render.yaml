@@ -12,4 +12,4 @@ services:
       - key: SEARCH_SIZE_PER_SOURCE
         value: "6"
       - key: PER_SOURCE_TIMEOUT
-        value: "35"
+        value: "22"
