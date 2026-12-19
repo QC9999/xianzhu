@@ -25,23 +25,23 @@ from musicdl import musicdl
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(HERE, 'static')
 
-APP_VERSION = '1.1.0'
+APP_VERSION = '1.2.0'
 
 # ---------------------------------------------------------------------------
 # 配置
 # ---------------------------------------------------------------------------
 SUPPORTED_SOURCES = {
     # 酷狗直连解析已失效：用综合曲库的酷狗上游结果实现“酷狗音乐”专属源
-    'KugouMusicClient':    {'label': '酷狗音乐', 'short': 'Kugou',    'default': True, 'via': 'JBSouMusicClient', 'root': 'kugou'},
+    'KugouMusicClient':    {'label': '酷狗音乐（实验）', 'short': 'Kugou', 'default': False, 'via': 'JBSouMusicClient', 'root': 'kugou'},
     'NeteaseMusicClient':  {'label': '网易云音乐', 'short': 'Netease', 'default': True},
     'QQMusicClient':       {'label': 'QQ音乐',   'short': 'QQ',       'default': True},
-    'KuwoMusicClient':     {'label': '酷我音乐', 'short': 'Kuwo',     'default': False},
-    'MituMusicClient':     {'label': '米兔音乐', 'short': 'Mitu',     'default': False},
+    'KuwoMusicClient':     {'label': '酷我音乐', 'short': 'Kuwo',     'default': True},
+    'MituMusicClient':     {'label': '米兔音乐', 'short': 'Mitu',     'default': True},
     'JBSouMusicClient':    {'label': '综合曲库', 'short': 'JBSou',    'default': False},
     'BodianMusicClient':   {'label': '波点音乐', 'short': 'Bodian',   'default': False},
 }
-SOURCE_ORDER = ['KugouMusicClient', 'NeteaseMusicClient', 'QQMusicClient', 'KuwoMusicClient',
-                'MituMusicClient', 'JBSouMusicClient', 'BodianMusicClient']
+SOURCE_ORDER = ['NeteaseMusicClient', 'QQMusicClient', 'MituMusicClient', 'KuwoMusicClient',
+                'KugouMusicClient', 'JBSouMusicClient', 'BodianMusicClient']
 
 # 综合曲库（煎饼搜）返回的结果会带上上游平台标识（root_source）
 ROOT_PLATFORM_LABELS = {
