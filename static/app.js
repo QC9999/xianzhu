@@ -55,6 +55,9 @@ const state = {
   sourceStatus: {},
   queue: [],
   index: -1,
+  restoringPlayback: false,
+  pendingSeek: null,
+  lastProgressSave: 0,
   mode: LS.get('xz_mode', 'loop'),
   current: null,
   tokenCache: new Map(),
@@ -578,17 +581,85 @@ if ('mediaSession' in navigator) {
   safe('seekto', d => { if (d && d.seekTime != null && isFinite(d.seekTime)) audio.currentTime = d.seekTime; });
 }
 
-function playRemote(track) {
+// ---------------------------------------------------------------------------
+// 上次听歌进度 / 播放列表持久化
+//   - 队列、当前歌曲、进度(秒) 存在 localStorage: xz_playback_state
+//   - 下次打开只保留「我的喜欢」里的歌；搜索时临时加进队列但没点红心的歌会被剔除
+//   - 恢复时已喜欢的歌走云端文件（playRef -> playCloud），不再找源
+// ---------------------------------------------------------------------------
+const PLAYBACK_KEY = 'xz_playback_state';
+function playbackItemSnapshot(q) {
+  if (!q) return null;
+  if (q.kind === 'local') {
+    if (!q.track || !q.track.meta) return null;
+    return { kind: 'local', id: q.track.id || '', meta: refOf(q.track.meta) };
+  }
+  const meta = q.kind === 'cloud' ? q.track : (q.track && q.track.meta ? q.track.meta : q.track);
+  if (!meta) return null;
+  return { kind: 'ref', meta: refOf(meta) };
+}
+function savePlaybackState() {
+  if (state.restoringPlayback) return;
+  const queue = (state.queue || []).map(playbackItemSnapshot).filter(Boolean);
+  let progress = 0;
+  if (state.pendingSeek != null) progress = +state.pendingSeek || 0;
+  else if (state.current && isFinite(audio.currentTime)) progress = audio.currentTime || 0;
+  const currentKey = state.current && state.current.meta ? tkey(state.current.meta) : null;
+  LS.set(PLAYBACK_KEY, {
+    queue: queue, index: state.index, currentKey: currentKey,
+    progress: Math.max(0, progress), savedAt: Date.now()
+  });
+  state.lastProgressSave = Date.now();
+}
+function restorePlaybackState() {
+  const saved = LS.get(PLAYBACK_KEY, null);
+  if (!saved || !Array.isArray(saved.queue) || !saved.queue.length) return false;
+  const kept = [], seen = new Set();
+  for (const raw of saved.queue) {
+    if (!raw || !raw.meta) continue;
+    const ref = refOf(raw.meta);
+    const key = tkey(ref);
+    if (seen.has(key)) continue;
+    // 核心规则：没有加入「我的喜欢」的歌，下次打开直接从上次播放列表剔除
+    if (!isLiked(ref)) continue;
+    seen.add(key);
+    kept.push({ kind: 'ref', track: ref });
+  }
+  if (!kept.length) { LS.remove(PLAYBACK_KEY); return false; }
+  let idx = -1;
+  if (saved.currentKey) idx = kept.findIndex(q => tkey(q.track) === saved.currentKey);
+  let progress = 0;
+  if (idx >= 0) {
+    progress = Math.max(0, +saved.progress || 0);
+  } else {
+    // 上次停在的那首不在喜欢里被剔除：从剔除后列表相近位置开始，进度归零
+    idx = Math.min(Math.max(0, +saved.index || 0), kept.length - 1);
+    progress = 0;
+  }
+  state.queue = kept;
+  state.index = idx;
+  renderQueue();
+  playQueueItem(idx, { startAt: progress, resume: true });
+  try { toast('已恢复上次播放' + (progress > 0 ? '：' + fmtTime(progress) : ''), 2400); } catch (e) {}
+  return true;
+}
+
+function playRemote(track, opts) {
   state.retried = false;
+  const startAt = opts && opts.startAt > 0 ? +opts.startAt : 0;
   state.current = { kind: 'remote', meta: refOf(track), track: track };
   state.lyricFor = null; state.lyrics = []; state.lyricIndex = -1;
+  state.pendingSeek = startAt;
   audio.src = '/api/stream/' + encodeURIComponent(track.token);
   audio.load();
   state.tokenCache.set(tkey(track), track);
   addRecent(refOf(track));
   loadLyrics(track);
+  savePlaybackState();
   audio.play().catch(err => {
-    if (err && err.name !== 'AbortError') { toast('播放失败：' + (err.message || err)); }
+    if (err && err.name !== 'AbortError' && !(opts && opts.resume && err.name === 'NotAllowedError')) {
+      toast('播放失败：' + (err.message || err));
+    }
   });
   updatePlayUI(); refreshRowMeta();
   if (state.view === 'liked' || state.view === 'recent' || state.view === 'playlist') renderMain();
@@ -751,15 +822,20 @@ async function saveCloudCodeFromInput() {
   updateBadges(); renderMain();
   updateCloudSyncText();
 }
-function playCloud(item) {
+function playCloud(item, opts) {
   state.retried = false;
+  const startAt = opts && opts.startAt > 0 ? +opts.startAt : 0;
   state.current = { kind: 'cloud', meta: refOf(item), track: item };
   state.lyricFor = null; state.lyrics = []; state.lyricIndex = -1;
+  state.pendingSeek = startAt;
   audio.src = cloudAudioUrl(item);
   audio.load();
   addRecent(refOf(item));
   if (item.lyric) applyLocalLyrics({ id: item.id, lyric: item.lyric }); else loadLyrics(null);
-  audio.play().catch(err => { if (err && err.name !== 'AbortError') toast('播放失败：' + (err.message || err)); });
+  savePlaybackState();
+  audio.play().catch(err => {
+    if (err && err.name !== 'AbortError' && !(opts && opts.resume && err.name === 'NotAllowedError')) toast('播放失败：' + (err.message || err));
+  });
   updatePlayUI(); refreshRowMeta();
   if (state.view === 'liked' || state.view === 'recent' || state.view === 'playlist') renderMain();
 }
@@ -774,26 +850,33 @@ function applyLocalLyrics(item) {
   scroll.innerHTML = state.lyrics.map((l, i) => '<div class="ly-line" data-i="' + i + '">' + esc(l.text) + '</div>').join('');
   syncLyrics(true);
 }
-function playLocal(item) {
+function playLocal(item, opts) {
   state.retried = false;
+  const startAt = opts && opts.startAt > 0 ? +opts.startAt : 0;
   state.current = { kind: 'local', meta: refOf(item.meta), track: item };
   state.lyricFor = null; state.lyrics = []; state.lyricIndex = -1;
+  state.pendingSeek = startAt;
   audio.src = localUrl(item);
   audio.load();
   if (item.lyric) applyLocalLyrics(item); else loadLyrics(null);
-  audio.play().catch(err => { if (err && err.name !== 'AbortError') toast('播放失败：' + (err.message || err)); });
+  savePlaybackState();
+  audio.play().catch(err => {
+    if (err && err.name !== 'AbortError' && !(opts && opts.resume && err.name === 'NotAllowedError')) toast('播放失败：' + (err.message || err));
+  });
   updatePlayUI(); refreshRowMeta();
   if (state.view === 'local') renderMain();
 }
-async function playRef(ref) {
+async function playRef(ref, opts) {
+  const startAt = opts && opts.startAt > 0 ? +opts.startAt : 0;
+  state.pendingSeek = startAt;
   // 已点红心并上传到云端的歌：直接播放云端文件，不再向后端找源
   const refKey = tkey(ref);
   const cloudItem = state.cloudMap.get(refKey);
-  if (cloudItem) { playCloud(cloudItem); return; }
+  if (cloudItem) { playCloud(cloudItem, opts); return; }
   // 旧版本缓存到本机 IndexedDB 的歌曲仍可离线播放
   if (!state.localTracks.length && !state.db) { try { await loadLocalTracks(); } catch (e) {} }
   const cachedLocal = state.localTracks.find(x => tkey(x.meta) === refKey);
-  if (cachedLocal) { playLocal(cachedLocal); return; }
+  if (cachedLocal) { playLocal(cachedLocal, opts); return; }
   // 解析中状态
   state.current = { kind: 'remote', meta: refOf(ref), track: { token: '' } };
   state.lyrics = []; state.lyricIndex = -1; loadLyrics(null);
@@ -801,25 +884,55 @@ async function playRef(ref) {
   $('#npSrc').textContent = '解析中'; $('#npCover').hidden = true; $('#npFallback').style.display = '';
   try {
     const t = await resolveTrack(ref);
-    playRemote(t);
+    playRemote(t, opts);
   } catch (e) {
     toast(e.message || '解析失败');
     state.current = null; updatePlayUI();
   }
 }
 function queueItemFor(kind, track) { return { kind: kind, track: track }; }
-function playQueueItem(i) {
+function playQueueItem(i, opts) {
   if (i < 0 || i >= state.queue.length) return;
   state.index = i;
   const q = state.queue[i];
-  if (q.kind === 'remote') playRemote(q.track);
-  else if (q.kind === 'cloud') playCloud(q.track);
-  else if (q.kind === 'local') playLocal(q.track);
-  else playRef(q.track).then(() => { if (state.current && state.current.kind === 'remote' && state.current.track && state.current.track.token) state.queue[i] = { kind: 'remote', track: state.current.track }; });
+  if (q.kind === 'remote') playRemote(q.track, opts);
+  else if (q.kind === 'cloud') playCloud(q.track, opts);
+  else if (q.kind === 'local') playLocal(q.track, opts);
+  else {
+    playRef(q.track, opts).then(() => {
+      if (state.current && state.current.kind === 'remote' && state.current.track && state.current.track.token) state.queue[i] = { kind: 'remote', track: state.current.track };
+      savePlaybackState();
+    });
+  }
+  savePlaybackState();
   renderQueue();
+}
+function enqueueSearchTrack(item) {
+  if (!item || !item.track) return;
+  const track = normalizeTrack(item.track);
+  const key = tkey(track);
+  let existing = -1;
+  for (let i = 0; i < state.queue.length; i++) {
+    const q = state.queue[i];
+    const m = q.kind === 'local' ? q.track.meta : (q.kind === 'cloud' ? q.track : (q.track && q.track.meta ? q.track.meta : q.track));
+    if (m && tkey(m) === key) { existing = i; break; }
+  }
+  if (existing >= 0) {
+    state.queue[existing] = { kind: 'remote', track: track };
+    state.index = existing;
+    toast('已在播放列表中，直接播放：' + (track.song_name || ''), 2200);
+    playQueueItem(existing);
+    return;
+  }
+  state.queue.push({ kind: 'remote', track: track });
+  state.index = state.queue.length - 1;
+  toast('已加入播放列表：' + (track.song_name || ''), 2200);
+  playQueueItem(state.index);
 }
 function playViewItem(idx) {
   const item = state.viewItems[idx]; if (!item) return;
+  // 搜索结果的歌曲：只是加入「我的播放列表」并播放，不把搜索结果整个替换成播放队列
+  if (state.view === 'results') { enqueueSearchTrack(item); return; }
   state.queue = state.viewItems.map(v => queueItemFor(v.kind, v.track));
   playQueueItem(idx);
 }
@@ -964,11 +1077,26 @@ function closeSleepModal() {
 
 // 音频事件
 audio.addEventListener('play', () => updatePlayUI());
-audio.addEventListener('pause', () => updatePlayUI());
+audio.addEventListener('pause', () => { updatePlayUI(); savePlaybackState(); });
 audio.addEventListener('loadedmetadata', () => {
   if (isFinite(audio.duration)) {
     $('#durTime').textContent = fmtTime(audio.duration);
     $('#lyDur').textContent = fmtTime(audio.duration);
+  }
+  if (state.pendingSeek != null) {
+    const maxPos = isFinite(audio.duration) && audio.duration > 0 ? Math.max(0, audio.duration - 0.3) : state.pendingSeek;
+    const target = Math.max(0, Math.min(+state.pendingSeek || 0, maxPos));
+    state.pendingSeek = null;
+    try { audio.currentTime = target; } catch (e) {}
+    if (isFinite(audio.duration) && audio.duration > 0) {
+      const p = Math.min(1000, Math.round(target / audio.duration * 1000));
+      $('#seek').value = p; paintRange($('#seek'));
+      $('#lySeek').value = p; paintRange($('#lySeek'));
+      $('#curTime').textContent = fmtTime(target);
+      $('#lyCur').textContent = fmtTime(target);
+    }
+    syncLyrics(true);
+    savePlaybackState();
   }
   updateNowPlaying();
 });
@@ -982,7 +1110,9 @@ audio.addEventListener('timeupdate', () => {
     $('#lyCur').textContent = fmtTime(audio.currentTime);
   }
   syncLyrics();
+  if (Date.now() - (state.lastProgressSave || 0) >= 1000) savePlaybackState();
 });
+audio.addEventListener('seeked', () => savePlaybackState());
 audio.addEventListener('ended', () => {
   if (sleepState && sleepState.mode === 'song-end') {
     clearSleep();
@@ -1373,6 +1503,7 @@ function bindEvents() {
       if (idx < state.index) state.index--;
       else if (curRemoved) state.index = Math.min(state.index, state.queue.length - 1);
       renderQueue(); updatePlayUI();
+      savePlaybackState();
       if (curRemoved && state.queue.length && state.index >= 0) { /* keep current playing, next uses updated index */ }
       return;
     }
@@ -1508,7 +1639,11 @@ async function init() {
     toast('无法连接后端服务，请检查网络后刷新', 3600);
   }
   updateBadges(); renderNav(); renderMain(); updatePlayUI();
-  cloudCode(); loadCloudLibrary();
+  cloudCode();
+  // 先同步云端喜欢 + 读取本地库，再恢复上次播放队列/进度
+  try { await loadCloudLibrary(false); } catch (e) {}
+  try { await loadLocalTracks(); } catch (e) {}
+  try { restorePlaybackState(); } catch (e) { console.warn('restore playback failed', e); }
   // 切回 App / 窗口重新聚焦 / 每 30 秒自动拉取一次云端喜欢，另一端新增或取消红心会自动合并
   let lastCloudRefresh = 0;
   const refreshCloud = () => {
@@ -1517,10 +1652,13 @@ async function init() {
     lastCloudRefresh = Date.now();
     loadCloudLibrary(false);
   };
-  document.addEventListener('visibilitychange', refreshCloud);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) savePlaybackState(); else refreshCloud();
+  });
   window.addEventListener('focus', refreshCloud);
+  window.addEventListener('pagehide', savePlaybackState);
+  window.addEventListener('beforeunload', savePlaybackState);
   setInterval(refreshCloud, 30000);
-  loadLocalTracks();
 }
 init();
 })();
