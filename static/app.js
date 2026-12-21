@@ -792,7 +792,7 @@ async function loadCloudLibrary(replaceLiked) {
         extras.forEach(it => {
           if (!it || !it.id) return;
           if (state.current && state.current.track && state.current.track.id === it.id) return;
-          fetch('/api/cloud/' + encodeURIComponent(codeAtStart) + '/like/' + encodeURIComponent(it.id), { method: 'DELETE' }).catch(() => {});
+          cloudRemoveItem(codeAtStart, it.id);
         });
       }, 150);
     }
@@ -874,11 +874,20 @@ async function removeLikeFromCloud(track) {
       if (v && v.id === it.id) state.cloudMap.delete(k);
     }
     state.cloudLikeKeys.delete(lk);
-    if (it.id) { try { await fetch('/api/cloud/' + encodeURIComponent(code) + '/like/' + encodeURIComponent(it.id), { method: 'DELETE' }); } catch (e) {} }
+    if (it.id) { await cloudRemoveItem(code, it.id); }
   }
   state.cloudLikeKeys.delete(lk);
   const known = cloudKnownGet(code); known.delete(lk); cloudKnownSet(code, known);
   if (state.view === 'liked') { renderMain(); updateCloudSyncText(); }
+}
+async function cloudRemoveItem(code, id) {
+  // ms.show 公网网关会拦截 DELETE，用 POST /unlike 等价接口删除云端喜欢
+  try {
+    const r = await fetch('/api/cloud/' + encodeURIComponent(code) + '/unlike/' + encodeURIComponent(id), {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}'
+    });
+    return r.ok;
+  } catch (e) { return false; }
 }
 async function copyCloudCode() {
   const t = cloudCode();
