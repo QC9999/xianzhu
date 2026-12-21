@@ -62,6 +62,7 @@ const state = {
   current: null,
   tokenCache: new Map(),
   cloudMap: new Map(),
+  cloudLikeKeys: new Set(),
   cloudCode: null,
   cloudStatusText: '',
   cloudUploading: new Set(),
@@ -99,12 +100,19 @@ function fmtSize(n) {
 function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
 function cleanAlbum(v) { const s = String(v == null ? '' : v).trim(); return s.toUpperCase() === 'NULL' ? '' : s; }
 function tkey(t) { return [t.source || t.source_key || '', t.root_source || '', t.song_name || '', t.singers || '', cleanAlbum(t.album)].join('|'); }
+function normLikePart(v) { return String(v == null ? '' : v).normalize('NFKC').toLowerCase().replace(/[\s\u3000]+/g, ' ').trim(); }
+function likeKey(t) {
+  const name = normLikePart(t && t.song_name), singer = normLikePart(t && t.singers);
+  if (!name && !singer) return 'tkey:' + tkey(t || {});
+  return name + '|' + singer;
+}
 function refOf(t) {
   return {
     song_name: t.song_name || '未知曲目', singers: t.singers || '未知艺人', album: cleanAlbum(t.album),
     source: t.source || t.source_key || 'MiguMusicClient', source_label: t.source_label || '',
     root_source: t.root_source || '', provider_label: t.provider_label || '',
-    ext: t.ext || '', duration: t.duration || '', duration_s: t.duration_s || null, lossless: !!t.lossless
+    ext: t.ext || '', duration: t.duration || '', duration_s: t.duration_s || null, lossless: !!t.lossless,
+    cloud_id: t.cloud_id || t.id || ''
   };
 }
 function durationSec(t) {
@@ -237,7 +245,7 @@ function rowHTML(track, idx, kind, opts) {
 function listHeadHTML() {
   return '<div class="list-head"><span></span><span></span><span>标题</span><span class="col-album">专辑</span><span>时长</span><span>音源 / 格式</span><span></span></div>';
 }
-function isLiked(t) { const k = tkey(t); return state.liked.some(x => tkey(x) === k); }
+function isLiked(t) { const k = likeKey(t); return state.liked.some(x => likeKey(x) === k); }
 function localExists(t) { const k = tkey(t); return state.localTracks.some(x => tkey(x.meta) === k); }
 
 // ---------------------------------------------------------------------------
@@ -615,6 +623,7 @@ function restorePlaybackState() {
   const saved = LS.get(PLAYBACK_KEY, null);
   if (!saved || !Array.isArray(saved.queue) || !saved.queue.length) return false;
   const kept = [], seen = new Set();
+  const seenLike = new Set();
   for (const raw of saved.queue) {
     if (!raw || !raw.meta) continue;
     const ref = refOf(raw.meta);
@@ -622,6 +631,9 @@ function restorePlaybackState() {
     if (seen.has(key)) continue;
     // 核心规则：没有加入「我的喜欢」的歌，下次打开直接从上次播放列表剔除
     if (!isLiked(ref)) continue;
+    const lk = likeKey(ref);
+    if (seenLike.has(lk)) continue;
+    seenLike.add(lk);
     seen.add(key);
     kept.push({ kind: 'ref', track: ref });
   }
@@ -639,8 +651,9 @@ function restorePlaybackState() {
   state.queue = kept;
   state.index = idx;
   renderQueue();
-  playQueueItem(idx, { startAt: progress, resume: true });
-  try { toast('已恢复上次播放' + (progress > 0 ? '：' + fmtTime(progress) : ''), 2400); } catch (e) {}
+  // 恢复列表与进度，但不自动播放；等用户点播放键后从上次进度继续
+  playQueueItem(idx, { startAt: progress, autoPlay: false });
+  try { toast('已恢复上次播放列表' + (progress > 0 ? '，停在 ' + fmtTime(progress) + '，点击播放继续' : '，点击播放开始'), 3200); } catch (e) {}
   return true;
 }
 
@@ -656,11 +669,11 @@ function playRemote(track, opts) {
   addRecent(refOf(track));
   loadLyrics(track);
   savePlaybackState();
-  audio.play().catch(err => {
-    if (err && err.name !== 'AbortError' && !(opts && opts.resume && err.name === 'NotAllowedError')) {
-      toast('播放失败：' + (err.message || err));
-    }
-  });
+  if (!(opts && opts.autoPlay === false)) {
+    audio.play().catch(err => {
+      if (err && err.name !== 'AbortError') { toast('播放失败：' + (err.message || err)); }
+    });
+  }
   updatePlayUI(); refreshRowMeta();
   if (state.view === 'liked' || state.view === 'recent' || state.view === 'playlist') renderMain();
 }
@@ -683,9 +696,7 @@ function cloudCode() {
 function cloudAudioUrl(item) {
   return '/api/cloud/' + encodeURIComponent(cloudCode()) + '/audio/' + encodeURIComponent(item.id);
 }
-function cloudUniqueCount() {
-  return new Set(Array.from(state.cloudMap.values()).map(it => it.id || it.key)).size;
-}
+function cloudUniqueCount() { return state.cloudLikeKeys.size; }
 function updateCloudSyncText(text) {
   if (text !== undefined) state.cloudStatusText = text;
   const el = $('#cloudSyncStatus');
@@ -700,6 +711,32 @@ function cloudKnownSet(code, set) {
   m[code] = Array.from(set);
   LS.set('xz_cloud_known', m);
 }
+function cloudQualityScore(it) {
+  const ext = String((it && it.ext) || '').toLowerCase();
+  let s = 0;
+  if (it && it.lossless) s += 1000;
+  if (ext === 'flac' || ext === 'wav') s += 300;
+  else if (ext === 'm4a' || ext === 'aac') s += 60;
+  else if (ext === 'mp3') s += 80;
+  s += Math.min(200, Math.log10(Math.max(1, +(it && it.size) || 1)) * 25);
+  return s;
+}
+function betterCloudItem(a, b) {
+  const sa = cloudQualityScore(a), sb = cloudQualityScore(b);
+  if (sa !== sb) return sa > sb;
+  const za = +(a.size || 0), zb = +(b.size || 0);
+  if (za !== zb) return za > zb;
+  return String(a.id || '') < String(b.id || '');
+}
+function dedupeLikedLocal() {
+  const seen = new Set(), out = [];
+  for (const x of state.liked) {
+    const k = likeKey(x);
+    if (seen.has(k)) continue;
+    seen.add(k); out.push(x);
+  }
+  if (out.length !== state.liked.length) { state.liked = out; persistState(); updateBadges(); }
+}
 async function loadCloudLibrary(replaceLiked) {
   try {
     const codeAtStart = cloudCode();
@@ -708,29 +745,57 @@ async function loadCloudLibrary(replaceLiked) {
     if (codeAtStart !== cloudCode()) return false;
     const list = await r.json();
     const arr = Array.isArray(list) ? list : [];
+    // 按「歌名 + 歌手」归并同一首歌：不同音源/不同专辑导致的重复只保留一个（优先无损/FLAC/大文件）
+    const byLike = new Map();
+    const extras = [];
+    for (const it of arr) {
+      const ref = refOf(it);
+      const lk = likeKey(ref);
+      const prev = byLike.get(lk);
+      if (!prev) byLike.set(lk, { item: it, ref: ref });
+      else if (betterCloudItem(it, prev.item)) { extras.push(prev.item); byLike.set(lk, { item: it, ref: ref }); }
+      else extras.push(it);
+    }
     const cm = new Map();
-    arr.forEach(it => { cm.set(it.key, it); cm.set(tkey(refOf(it)), it); });
+    for (const pair of byLike.values()) {
+      const it = pair.item, ref = pair.ref;
+      cm.set(it.key, it); cm.set(tkey(ref), it);
+      if (it.id) cm.set('id:' + it.id, it);
+    }
     state.cloudMap = cm;
-    const cloudLiked = arr.map(it => refOf(it));
-    const cloudKeys = new Set(cloudLiked.map(tkey));
+    state.cloudLikeKeys = new Set(byLike.keys());
+    const cloudLiked = Array.from(byLike.values()).map(v => v.ref);
     const known = cloudKnownGet(codeAtStart);
     let removedCount = 0;
     // 上一次同步时云端存在、现在云端没有的 = 另一台设备取消了红心，本机也要移除
-    const keptLiked = state.liked.filter(x => {
-      const k = tkey(x);
-      if (cloudKeys.has(k) || !known.has(k)) return true;
-      removedCount++; return false;
-    });
-    const localOnly = keptLiked.filter(x => !cloudKeys.has(tkey(x)));
+    // 本机有、云端和已知集合都没有的 = 需要上传合并的本机喜欢（按 likeKey 去重）
+    const localSeen = new Map();
+    for (const x of state.liked) {
+      const lk = likeKey(x);
+      if (byLike.has(lk)) continue;
+      if (known.has(lk)) { removedCount++; continue; }
+      if (!localSeen.has(lk)) localSeen.set(lk, x);
+    }
+    const localOnly = Array.from(localSeen.values());
     // 合并而不是覆盖：云端已有的 + 本机已有但云端还没有的（稍后自动上传到当前同步码）
     const merged = cloudLiked.concat(localOnly);
-    const changed = merged.length !== state.liked.length || merged.some((x, i) => tkey(x) !== tkey(state.liked[i] || {}));
+    const changed = merged.length !== state.liked.length || merged.some((x, i) => likeKey(x) !== likeKey(state.liked[i] || {}));
     if (changed) { state.liked = merged; persistState(); updateBadges(); }
-    // 已经完成上传的 key 会随 uploadLikeToCloud 加入 known；这里先记录云端当前的 key 集合
-    cloudKnownSet(codeAtStart, new Set(cloudKeys));
-    updateCloudSyncText('云端 ' + arr.length + ' 首' + (localOnly.length ? ' · 本机另有 ' + localOnly.length + ' 首待合并上传' : ' · 已与本机同步') + (removedCount ? ' · 已同步移除 ' + removedCount + ' 首' : ''));
+    // known 用 likeKey（歌名+歌手）记录；uploadLikeToCloud 成功后会加入
+    cloudKnownSet(codeAtStart, new Set(byLike.keys()));
+    updateCloudSyncText('云端 ' + byLike.size + ' 首' + (localOnly.length ? ' · 本机另有 ' + localOnly.length + ' 首待合并上传' : ' · 已与本机同步') + (removedCount ? ' · 已同步移除 ' + removedCount + ' 首' : '') + (extras.length ? ' · 已清理 ' + extras.length + ' 首重复' : ''));
     if (state.view === 'liked') { if (changed) renderMain(); updateCloudSyncText(); }
     if (localOnly.length) setTimeout(() => syncMissingLikesToCloud(false), 50);
+    // 云端同身份重复项（同一歌名+歌手的不同音源版本）后台清理，保留最优版本；正在播放的文件跳过
+    if (extras.length) {
+      setTimeout(() => {
+        extras.forEach(it => {
+          if (!it || !it.id) return;
+          if (state.current && state.current.track && state.current.track.id === it.id) return;
+          fetch('/api/cloud/' + encodeURIComponent(codeAtStart) + '/like/' + encodeURIComponent(it.id), { method: 'DELETE' }).catch(() => {});
+        });
+      }, 150);
+    }
     return true;
   } catch (e) {
     updateCloudSyncText('读取云端喜欢失败：' + (e.message || e));
@@ -742,11 +807,11 @@ async function syncMissingLikesToCloud(force) {
   state.cloudSyncing = true;
   try {
     while (true) {
-      const missing = state.liked.filter(t => !state.cloudMap.has(tkey(t)) && (force || !state.cloudSyncTried.has(tkey(t))));
+      const missing = state.liked.filter(t => !state.cloudLikeKeys.has(likeKey(t)) && (force || !state.cloudSyncTried.has(likeKey(t))));
       if (!missing.length) break;
       const track = missing[0];
       const key = tkey(track);
-      if (!force) state.cloudSyncTried.add(key);
+      if (!force) state.cloudSyncTried.add(likeKey(track));
       updateCloudSyncText('正在把本机喜欢的「' + (track.song_name || '') + '」合并上传到云端…（还剩 ' + missing.length + ' 首）');
       await uploadLikeToCloud(track, { silent: true });
     }
@@ -759,7 +824,8 @@ async function syncMissingLikesToCloud(force) {
 async function uploadLikeToCloud(track, opts) {
   const silent = !!(opts && opts.silent);
   const key = tkey(track);
-  if (state.cloudMap.has(key)) return true;
+  const lk = likeKey(track);
+  if (state.cloudLikeKeys.has(lk)) return true;
   if (state.cloudUploading.has(key)) return false;
   state.cloudUploading.add(key);
   try {
@@ -775,8 +841,11 @@ async function uploadLikeToCloud(track, opts) {
     }
     const item = await r.json();
     if (codeAtStart !== cloudCode()) return false;
-    state.cloudMap.set(key, item); state.cloudMap.set(tkey(refOf(item)), item);
-    const known = cloudKnownGet(codeAtStart); known.add(key); known.add(tkey(refOf(item))); cloudKnownSet(codeAtStart, known);
+    const itemRef = refOf(item), itemLk = likeKey(itemRef);
+    state.cloudMap.set(key, item); state.cloudMap.set(tkey(itemRef), item); state.cloudMap.set(item.key, item);
+    if (item.id) state.cloudMap.set('id:' + item.id, item);
+    state.cloudLikeKeys.add(lk); state.cloudLikeKeys.add(itemLk);
+    const known = cloudKnownGet(codeAtStart); known.add(lk); known.add(itemLk); cloudKnownSet(codeAtStart, known);
     if (!isLiked(track)) { await removeLikeFromCloud(track); return false; }
     if (!silent) toast('「' + remote.song_name + '」已上传到云端，下次直接在线播放', 3200);
     if (state.view === 'liked') { if (!silent) renderMain(); updateCloudSyncText(); }
@@ -790,13 +859,25 @@ async function uploadLikeToCloud(track, opts) {
   }
 }
 async function removeLikeFromCloud(track) {
-  const key = tkey(track);
-  const item = state.cloudMap.get(key);
-  if (!item) return;
-  state.cloudMap.delete(key);
-  state.cloudMap.delete(tkey(refOf(item)));
-  const known = cloudKnownGet(cloudCode()); known.delete(key); known.delete(tkey(refOf(item))); cloudKnownSet(cloudCode(), known);
-  try { await fetch('/api/cloud/' + encodeURIComponent(cloudCode()) + '/like/' + encodeURIComponent(item.id), { method: 'DELETE' }); } catch (e) {}
+  const lk = likeKey(track), code = cloudCode(), key = tkey(track);
+  const uniq = new Map();
+  Array.from(state.cloudMap.values()).forEach(it => { if (it && it.id) uniq.set(it.id, it); });
+  let matches = Array.from(uniq.values()).filter(it => likeKey(refOf(it)) === lk);
+  if (!matches.length) {
+    const exact = state.cloudMap.get(key);
+    if (exact && exact.id) matches = [exact];
+    else if (track.cloud_id) matches = [{ id: track.cloud_id }];
+  }
+  // 删除所有同身份（歌名+歌手）的云端重复项，避免取消后又被另一条云端记录带回来
+  for (const it of matches) {
+    for (const [k, v] of Array.from(state.cloudMap.entries())) {
+      if (v && v.id === it.id) state.cloudMap.delete(k);
+    }
+    state.cloudLikeKeys.delete(lk);
+    if (it.id) { try { await fetch('/api/cloud/' + encodeURIComponent(code) + '/like/' + encodeURIComponent(it.id), { method: 'DELETE' }); } catch (e) {} }
+  }
+  state.cloudLikeKeys.delete(lk);
+  const known = cloudKnownGet(code); known.delete(lk); cloudKnownSet(code, known);
   if (state.view === 'liked') { renderMain(); updateCloudSyncText(); }
 }
 async function copyCloudCode() {
@@ -833,9 +914,9 @@ function playCloud(item, opts) {
   addRecent(refOf(item));
   if (item.lyric) applyLocalLyrics({ id: item.id, lyric: item.lyric }); else loadLyrics(null);
   savePlaybackState();
-  audio.play().catch(err => {
-    if (err && err.name !== 'AbortError' && !(opts && opts.resume && err.name === 'NotAllowedError')) toast('播放失败：' + (err.message || err));
-  });
+  if (!(opts && opts.autoPlay === false)) {
+    audio.play().catch(err => { if (err && err.name !== 'AbortError') toast('播放失败：' + (err.message || err)); });
+  }
   updatePlayUI(); refreshRowMeta();
   if (state.view === 'liked' || state.view === 'recent' || state.view === 'playlist') renderMain();
 }
@@ -847,7 +928,7 @@ function applyLocalLyrics(item) {
   state.lyricIndex = -1;
   if (!scroll) return;
   if (!state.lyrics.length) { scroll.innerHTML = '<div class="ly-empty">本地音乐暂无歌词</div>'; return; }
-  scroll.innerHTML = state.lyrics.map((l, i) => '<div class="ly-line" data-i="' + i + '">' + esc(l.text) + '</div>').join('');
+  scroll.innerHTML = lyricsLinesHTML();
   syncLyrics(true);
 }
 function playLocal(item, opts) {
@@ -860,9 +941,9 @@ function playLocal(item, opts) {
   audio.load();
   if (item.lyric) applyLocalLyrics(item); else loadLyrics(null);
   savePlaybackState();
-  audio.play().catch(err => {
-    if (err && err.name !== 'AbortError' && !(opts && opts.resume && err.name === 'NotAllowedError')) toast('播放失败：' + (err.message || err));
-  });
+  if (!(opts && opts.autoPlay === false)) {
+    audio.play().catch(err => { if (err && err.name !== 'AbortError') toast('播放失败：' + (err.message || err)); });
+  }
   updatePlayUI(); refreshRowMeta();
   if (state.view === 'local') renderMain();
 }
@@ -1141,8 +1222,8 @@ audio.addEventListener('error', () => {
 // ---------------------------------------------------------------------------
 function toggleLike(track) {
   if (!track) return;
-  const key = tkey(track);
-  if (isLiked(track)) { state.liked = state.liked.filter(x => tkey(x) !== key); toast('已取消喜欢'); }
+  const key = tkey(track), lk = likeKey(track);
+  if (isLiked(track)) { state.liked = state.liked.filter(x => likeKey(x) !== lk); toast('已取消喜欢'); }
   else {
     state.liked.unshift(refOf(track));
     toast('已添加到「我的喜欢」，正在上传到云端…');
@@ -1155,7 +1236,7 @@ function toggleLike(track) {
   else $$('#content .track-row').forEach(row => {
     const item = state.viewItems[+row.dataset.idx]; if (!item) return;
     const meta = item.kind === 'local' ? item.track.meta : item.track;
-    if (tkey(meta) !== key) return;
+    if (likeKey(meta) !== lk) return;
     const btn = row.querySelector('[data-act="like"]'); if (btn) { const l = isLiked(meta); btn.classList.toggle('liked', l); btn.textContent = l ? '♥' : '♡'; btn.title = l ? '取消喜欢' : '喜欢'; }
   });
 }
@@ -1320,6 +1401,25 @@ function parseLrc(text) {
   out.sort((a, b) => a.t - b.t);
   return out;
 }
+function lyricsLinesHTML() {
+  return state.lyrics.map((l, i) => '<div class="ly-line" data-i="' + i + '"><button class="ly-play" type="button" data-ly-play="' + i + '" title="从这句开始播放" aria-label="从这句开始播放"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.14v13.72a1 1 0 0 0 1.5.86l11-6.86a1 1 0 0 0 0-1.72l-11-6.86A1 1 0 0 0 8 5.14z"/></svg></button><span class="ly-text">' + esc(l.text) + '</span></div>').join('');
+}
+function playFromLyricIndex(i) {
+  const line = state.lyrics && state.lyrics[i];
+  if (!line) return;
+  if (!state.current || !audio.src) { toast('还没有正在播放的歌曲'); return; }
+  const target = Math.max(0, +line.t || 0);
+  const maxPos = isFinite(audio.duration) && audio.duration > 0 ? Math.max(0, audio.duration - 0.15) : target;
+  const pos = Math.min(target, maxPos);
+  state.pendingSeek = pos;
+  try {
+    if (audio.readyState >= 1) { audio.currentTime = pos; state.pendingSeek = null; }
+  } catch (e) {}
+  state.lyricIndex = -1;
+  audio.play().catch(err => toast('播放失败：' + (err.message || err)));
+  syncLyrics(true);
+  savePlaybackState();
+}
 async function loadLyrics(track) {
   state.lyrics = []; state.lyricIndex = -1; state.lyricFor = track ? track.token : null;
   const scroll = $('#lyricsScroll');
@@ -1331,7 +1431,7 @@ async function loadLyrics(track) {
     if (!state.current || state.lyricFor !== track.token) return;
     state.lyrics = parseLrc(j.lyric || '');
     if (!state.lyrics.length) { scroll.innerHTML = '<div class="ly-empty">' + (j.expired ? '歌词已过期，重新播放可恢复' : '这首暂时没有歌词') + '</div>'; return; }
-    scroll.innerHTML = state.lyrics.map((l, i) => '<div class="ly-line" data-i="' + i + '">' + esc(l.text) + '</div>').join('');
+    scroll.innerHTML = lyricsLinesHTML();
     state.lyricIndex = -1; syncLyrics(true);
   } catch (e) { scroll.innerHTML = '<div class="ly-empty">歌词加载失败</div>'; }
 }
@@ -1461,6 +1561,12 @@ function bindEvents() {
   $('#lyricsBtn').addEventListener('click', openLyrics);
   $('#discBtn').addEventListener('click', openLyrics);
   $('#lyricsClose').addEventListener('click', closeLyrics);
+  $('#lyricsScroll').addEventListener('click', e => {
+    const b = e.target.closest('.ly-play');
+    if (!b) return;
+    e.preventDefault(); e.stopPropagation();
+    playFromLyricIndex(+b.dataset.lyPlay);
+  });
   $('#queueBtn').addEventListener('click', () => { if ($('#queueDrawer').hidden) openQueue(); else closeQueue(); });
   $('#queueClose').addEventListener('click', closeQueue);
   // 云端同步码：复制 / 使用另一台设备的同步码
@@ -1624,6 +1730,7 @@ async function init() {
   if (!MODE_TEXT[state.mode]) state.mode = 'loop';
   updateModeUI();
   restoreSleep();
+  dedupeLikedLocal();
   // v4：默认开启 网易云 / QQ / 米兔 / 酷我；酷狗仅作可选实验源；旧版选择不再沿用
   const savedEnabled = LS.get('xz_enabled_v4', null);
   if (Array.isArray(savedEnabled) && savedEnabled.length) state.enabled = new Set(savedEnabled.filter(id => SOURCES_FALLBACK.some(s => s.id === id)));
