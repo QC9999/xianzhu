@@ -28,7 +28,7 @@ from musicdl import musicdl
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(HERE, 'static')
 
-APP_VERSION = '1.4.2'
+APP_VERSION = '1.4.3'
 
 # ---------------------------------------------------------------------------
 # 配置
@@ -1053,6 +1053,12 @@ def api_cloud_unlike(code, sid):
             except Exception: pass
             _cloud_write_index(d, keep)
     return jsonify({'ok': True})
+
+
+@app.route('/api/cloud/<code>/unlike/<sid>', methods=['POST'])
+def api_cloud_unlike_post(code, sid):
+    """魔搭公网网关（ms.show）会拦截 DELETE 方法，前端改用 POST 调用同一个删除逻辑。"""
+    return api_cloud_unlike(code, sid)
 
 
 @app.route('/api/cloud/<code>/audio/<sid>')
