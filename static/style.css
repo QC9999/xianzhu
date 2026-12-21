@@ -246,12 +246,12 @@ input[type=range]::-moz-range-thumb{width:12px;height:12px;border:0;border-radiu
 .ly-line.cur{color:#fff;font-size:22px;font-weight:700;transform:scale(1.02);text-shadow:0 2px 18px rgba(255,80,100,.35)}
 .ly-line.near{color:rgba(255,255,255,.7)}
 .ly-text{flex:1;min-width:0}
-.ly-play{flex:none;width:28px;height:28px;padding:0;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;background:rgba(255,59,78,.16);border:1px solid rgba(255,59,78,.42);color:#ff8a95;opacity:0;transition:opacity .15s,background .15s,color .15s,transform .15s;cursor:pointer}
+.ly-play{flex:none;width:28px;height:28px;padding:0;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;background:rgba(255,59,78,.16);border:1px solid rgba(255,59,78,.42);color:#ff8a95;opacity:.42;transition:opacity .15s,background .15s,color .15s,transform .15s;cursor:pointer}
 .ly-play svg{width:13px;height:13px;fill:currentColor;pointer-events:none}
 .ly-line:hover .ly-play,.ly-line.cur .ly-play,.ly-play:focus-visible{opacity:1}
 .ly-play:hover{background:#ff4758;border-color:#ff4758;color:#fff;transform:scale(1.08)}
 .ly-play:active{transform:scale(.94)}
-@media (hover:none){.ly-play{opacity:.62}.ly-line.cur .ly-play{opacity:1}}
+@media (hover:none){.ly-play{opacity:.78}.ly-line.cur .ly-play{opacity:1}}
 .ly-empty{padding-top:36vh;text-align:center;color:rgba(255,255,255,.5);font-size:15px}
 
 /* ---------------- 队列抽屉 ---------------- */
