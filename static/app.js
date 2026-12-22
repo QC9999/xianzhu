@@ -58,6 +58,9 @@ const state = {
   restoringPlayback: false,
   pendingSeek: null,
   lastProgressSave: 0,
+  playIntent: false,
+  autoResumeTimer: null,
+  autoResumeAttempts: 0,
   mode: LS.get('xz_mode', 'loop'),
   current: null,
   tokenCache: new Map(),
@@ -584,15 +587,41 @@ function postMediaState() {
     }, '*');
   } catch (e) {}
 }
+function setPlayIntent(v) {
+  state.playIntent = !!v;
+  if (!state.playIntent) {
+    if (state.autoResumeTimer) { clearTimeout(state.autoResumeTimer); state.autoResumeTimer = null; }
+  } else {
+    state.autoResumeAttempts = 0;
+  }
+}
+function scheduleAutoResume() {
+  if (!state.playIntent || !state.current) return;
+  if (state.autoResumeTimer) return;
+  if (state.autoResumeAttempts >= 15) return;
+  state.autoResumeTimer = setTimeout(() => {
+    state.autoResumeTimer = null;
+    if (!state.playIntent || !state.current) return;
+    if (audio.paused && !audio.ended && audio.src) {
+      state.autoResumeAttempts++;
+      audio.play().catch(() => {});
+    }
+  }, 260);
+}
 window.addEventListener('message', e => {
   const d = e.data;
   if (!d || d.source !== 'xianzhu-native' || d.type !== 'media-command') return;
   const cmd = String(d.command || '');
   if (cmd === 'toggle') togglePlay();
-  else if (cmd === 'pause') { try { audio.pause(); } catch (e) {} }
-  else if (cmd === 'stop') { try { audio.pause(); audio.currentTime = 0; } catch (e) {} savePlaybackState(); }
+  else if (cmd === 'pause') { setPlayIntent(false); try { audio.pause(); } catch (e) {} }
+  else if (cmd === 'stop') { setPlayIntent(false); try { audio.pause(); audio.currentTime = 0; } catch (e) {} savePlaybackState(); }
   else if (cmd === 'next') playNext(false);
   else if (cmd === 'prev') playPrev();
+  else if (cmd === 'resume-if-playing') {
+    if (state.playIntent && audio.paused && !audio.ended) {
+      audio.play().catch(() => {});
+    }
+  }
   setTimeout(postMediaState, 60);
 });
 function updateMediaSession() {
@@ -609,8 +638,8 @@ function updateMediaSession() {
 if ('mediaSession' in navigator) {
   const ms = navigator.mediaSession;
   const safe = (a, f) => { try { ms.setActionHandler(a, f); } catch (e) {} };
-  safe('play', () => { if (audio.paused) audio.play().catch(() => {}); });
-  safe('pause', () => audio.pause());
+  safe('play', () => { if (audio.paused) { setPlayIntent(true); audio.play().catch(() => {}); } });
+  safe('pause', () => { setPlayIntent(false); audio.pause(); });
   safe('previoustrack', () => playPrev());
   safe('nexttrack', () => playNext(false));
   safe('seekto', d => { if (d && d.seekTime != null && isFinite(d.seekTime)) audio.currentTime = d.seekTime; });
@@ -687,6 +716,8 @@ function restorePlaybackState() {
 function playRemote(track, opts) {
   state.retried = false;
   const startAt = opts && opts.startAt > 0 ? +opts.startAt : 0;
+  const autoPlay = !(opts && opts.autoPlay === false);
+  setPlayIntent(autoPlay);
   state.current = { kind: 'remote', meta: refOf(track), track: track };
   state.lyricFor = null; state.lyrics = []; state.lyricIndex = -1;
   state.pendingSeek = startAt;
@@ -696,7 +727,7 @@ function playRemote(track, opts) {
   addRecent(refOf(track));
   loadLyrics(track);
   savePlaybackState();
-  if (!(opts && opts.autoPlay === false)) {
+  if (autoPlay) {
     audio.play().catch(err => {
       if (err && err.name !== 'AbortError') { toast('播放失败：' + (err.message || err)); }
     });
@@ -942,6 +973,8 @@ async function saveCloudCodeFromInput() {
 function playCloud(item, opts) {
   state.retried = false;
   const startAt = opts && opts.startAt > 0 ? +opts.startAt : 0;
+  const autoPlay = !(opts && opts.autoPlay === false);
+  setPlayIntent(autoPlay);
   state.current = { kind: 'cloud', meta: refOf(item), track: item };
   state.lyricFor = null; state.lyrics = []; state.lyricIndex = -1;
   state.pendingSeek = startAt;
@@ -950,7 +983,7 @@ function playCloud(item, opts) {
   addRecent(refOf(item));
   if (item.lyric) applyLocalLyrics({ id: item.id, lyric: item.lyric }); else loadLyrics(null);
   savePlaybackState();
-  if (!(opts && opts.autoPlay === false)) {
+  if (autoPlay) {
     audio.play().catch(err => { if (err && err.name !== 'AbortError') toast('播放失败：' + (err.message || err)); });
   }
   updatePlayUI(); refreshRowMeta();
@@ -970,6 +1003,8 @@ function applyLocalLyrics(item) {
 function playLocal(item, opts) {
   state.retried = false;
   const startAt = opts && opts.startAt > 0 ? +opts.startAt : 0;
+  const autoPlay = !(opts && opts.autoPlay === false);
+  setPlayIntent(autoPlay);
   state.current = { kind: 'local', meta: refOf(item.meta), track: item };
   state.lyricFor = null; state.lyrics = []; state.lyricIndex = -1;
   state.pendingSeek = startAt;
@@ -977,7 +1012,7 @@ function playLocal(item, opts) {
   audio.load();
   if (item.lyric) applyLocalLyrics(item); else loadLyrics(null);
   savePlaybackState();
-  if (!(opts && opts.autoPlay === false)) {
+  if (autoPlay) {
     audio.play().catch(err => { if (err && err.name !== 'AbortError') toast('播放失败：' + (err.message || err)); });
   }
   updatePlayUI(); refreshRowMeta();
@@ -1079,8 +1114,13 @@ function togglePlay() {
     toast('先从搜索或列表里选一首歌吧'); return;
   }
   if (!audio.src) return;
-  if (audio.paused || audio.ended) audio.play().catch(err => toast('播放失败：' + (err.message || err)));
-  else audio.pause();
+  if (audio.paused || audio.ended) {
+    setPlayIntent(true);
+    audio.play().catch(err => toast('播放失败：' + (err.message || err)));
+  } else {
+    setPlayIntent(false);
+    audio.pause();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1144,6 +1184,7 @@ function clearSleep() {
 function sleepTick() {
   if (!sleepState) { stopSleepTicker(); updateSleepUI(); return; }
   if (sleepState.mode === 'minutes' && Date.now() >= sleepState.endsAt) {
+    setPlayIntent(false);
     try { audio.pause(); } catch (e) {}
     clearSleep();
     updatePlayUI();
@@ -1193,8 +1234,11 @@ function closeSleepModal() {
 }
 
 // 音频事件
-audio.addEventListener('play', () => updatePlayUI());
-audio.addEventListener('pause', () => { updatePlayUI(); savePlaybackState(); });
+audio.addEventListener('play', () => { state.autoResumeAttempts = 0; updatePlayUI(); });
+audio.addEventListener('pause', () => {
+  updatePlayUI(); savePlaybackState();
+  if (state.playIntent && state.current && !audio.ended) scheduleAutoResume();
+});
 audio.addEventListener('loadedmetadata', () => {
   if (isFinite(audio.duration)) {
     $('#durTime').textContent = fmtTime(audio.duration);
@@ -1232,6 +1276,7 @@ audio.addEventListener('timeupdate', () => {
 audio.addEventListener('seeked', () => savePlaybackState());
 audio.addEventListener('ended', () => {
   if (sleepState && sleepState.mode === 'song-end') {
+    setPlayIntent(false);
     clearSleep();
     updatePlayUI();
     toast('已播完当前歌曲，定时关闭', 3600);
@@ -1250,6 +1295,7 @@ audio.addEventListener('error', () => {
   }
   if (cur.kind === 'local') toast('本地文件无法播放，可能已损坏');
   else toast('播放失败：音源失效或格式不受支持');
+  setPlayIntent(false);
   updatePlayUI();
 });
 
@@ -1452,6 +1498,7 @@ function playFromLyricIndex(i) {
     if (audio.readyState >= 1) { audio.currentTime = pos; state.pendingSeek = null; }
   } catch (e) {}
   state.lyricIndex = -1;
+  setPlayIntent(true);
   audio.play().catch(err => toast('播放失败：' + (err.message || err)));
   syncLyrics(true);
   savePlaybackState();
