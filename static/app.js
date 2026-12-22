@@ -61,6 +61,7 @@ const state = {
   playIntent: false,
   autoResumeTimer: null,
   autoResumeAttempts: 0,
+  lastAutoResumeAt: 0,
   mode: LS.get('xz_mode', 'loop'),
   current: null,
   tokenCache: new Map(),
@@ -596,9 +597,14 @@ function setPlayIntent(v) {
   }
 }
 function scheduleAutoResume() {
+  // 只在切到后台/其他 App 时做有限次恢复尝试，避免与系统音频焦点互相争抢造成“一停一放”
+  if (!document.hidden) return;
   if (!state.playIntent || !state.current) return;
   if (state.autoResumeTimer) return;
-  if (state.autoResumeAttempts >= 15) return;
+  if (state.autoResumeAttempts >= 4) return;
+  const now = Date.now();
+  if (now - (state.lastAutoResumeAt || 0) < 900) return;
+  state.lastAutoResumeAt = now;
   state.autoResumeTimer = setTimeout(() => {
     state.autoResumeTimer = null;
     if (!state.playIntent || !state.current) return;
@@ -606,7 +612,7 @@ function scheduleAutoResume() {
       state.autoResumeAttempts++;
       audio.play().catch(() => {});
     }
-  }, 260);
+  }, 450);
 }
 window.addEventListener('message', e => {
   const d = e.data;
@@ -1848,7 +1854,10 @@ async function init() {
     loadCloudLibrary(false);
   };
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) savePlaybackState(); else refreshCloud();
+    if (document.hidden) {
+      savePlaybackState();
+      if (state.playIntent && audio.paused && !audio.ended) scheduleAutoResume();
+    } else refreshCloud();
   });
   window.addEventListener('focus', refreshCloud);
   window.addEventListener('pagehide', savePlaybackState);
