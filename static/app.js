@@ -567,7 +567,34 @@ function updatePlayUI() {
   });
   if ('mediaSession' in navigator) { try { navigator.mediaSession.playbackState = playing ? 'playing' : 'paused'; } catch (e) {} }
   updateNowPlaying();
+  postMediaState();
 }
+function postMediaState() {
+  if (window.parent === window) return;
+  try {
+    const cur = state.current;
+    window.parent.postMessage({
+      source: 'xianzhu-app', type: 'media-state',
+      playing: !!(cur && !audio.paused && !audio.ended),
+      title: cur && cur.meta ? (cur.meta.song_name || '未知曲目') : '弦柱',
+      artist: cur && cur.meta ? (cur.meta.singers || '') : '',
+      durationMs: isFinite(audio.duration) && audio.duration > 0 ? Math.round(audio.duration * 1000) : 0,
+      positionMs: isFinite(audio.currentTime) ? Math.round(audio.currentTime * 1000) : 0,
+      canPrev: state.queue.length > 1, canNext: state.queue.length > 1
+    }, '*');
+  } catch (e) {}
+}
+window.addEventListener('message', e => {
+  const d = e.data;
+  if (!d || d.source !== 'xianzhu-native' || d.type !== 'media-command') return;
+  const cmd = String(d.command || '');
+  if (cmd === 'toggle') togglePlay();
+  else if (cmd === 'pause') { try { audio.pause(); } catch (e) {} }
+  else if (cmd === 'stop') { try { audio.pause(); audio.currentTime = 0; } catch (e) {} savePlaybackState(); }
+  else if (cmd === 'next') playNext(false);
+  else if (cmd === 'prev') playPrev();
+  setTimeout(postMediaState, 60);
+});
 function updateMediaSession() {
   if (!('mediaSession' in navigator)) return;
   const cur = state.current; if (!cur) return;
