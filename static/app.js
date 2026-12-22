@@ -1262,6 +1262,11 @@ audio.addEventListener('loadedmetadata', () => {
   updateNowPlaying();
 });
 audio.addEventListener('timeupdate', () => {
+  if (document.hidden) {
+    // 切到其他 App / 黑屏时不做歌词与进度条 DOM 重绘，降低 WebView 负载避免音频卡顿
+    if (Date.now() - (state.lastProgressSave || 0) >= 1000) savePlaybackState();
+    return;
+  }
   const d = audio.duration;
   if (d && isFinite(d)) {
     const p = Math.min(1000, Math.round(audio.currentTime / d * 1000));
